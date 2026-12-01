@@ -68,10 +68,10 @@ app.use((err, req, res, next) => {
 
 // Start Server with graceful fallback if default port is in use
 function startServer(portToTry) {
-  const server = app.listen(portToTry, async () => {
+  const server = app.listen(portToTry, '0.0.0.0', async () => {
     console.log('====================================================');
-    console.log(`[Smart Dan Peti Server] Listening on port ${portToTry}`);
-    console.log(`[API Base URL] http://localhost:${portToTry}/api`);
+    console.log(`[Smart Dan Peti Server] Listening on port ${portToTry} (All Interfaces 0.0.0.0)`);
+    console.log(`[API Localhost] http://localhost:${portToTry}/api`);
     console.log('====================================================');
     await testConnection();
   });

@@ -109,11 +109,44 @@ export const api = {
   triggerTamperAlert: (id) => request(`/devices/${id}/tamper-alert`, { method: 'POST' }),
   emptyBoxDualAuth: (id, data) => request(`/devices/${id}/empty-dual-auth`, { method: 'POST', body: JSON.stringify(data) }),
 
-  // Pending Detections (Demo Detection Mode)
+  // Pending Detections (Demo Detection Mode & Mobile Hardware Scanner)
   getPendingDetections: (status = 'PENDING') => request(`/detections/pending?status=${status}`),
   simulateDetection: (data) => request('/detections/simulate', { method: 'POST', body: JSON.stringify(data) }),
   approveDetection: (id, data = {}) => request(`/detections/${id}/approve`, { method: 'POST', body: JSON.stringify(data) }),
   rejectDetection: (id, data = {}) => request(`/detections/${id}/reject`, { method: 'POST', body: JSON.stringify(data) }),
+  sendCameraScan: (data) => request('/detections/camera-scan', { method: 'POST', body: JSON.stringify(data) }),
+  getScannerPairInfo: () => request('/detections/scanner-pair-info'),
+
+  // Flask + OpenCV Vision Engine (/cv proxy)
+  checkOpenCVHealth: () => fetch('/cv/health').then((r) => r.json()).catch(() => ({ success: false })),
+  analyzeOpenCVFrame: (data) =>
+    fetch('/cv/analyze-frame', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    }).then((r) => r.json()),
+  calibrateOpenCVBelt: (data) =>
+    fetch('/cv/calibrate-belt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    }).then((r) => r.json()),
+  resetOpenCVBelt: (data) =>
+    fetch('/cv/reset-belt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    }).then((r) => r.json()),
+  startOpenCVStream: (data) =>
+    fetch('/cv/stream/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    }).then((r) => r.json()),
+  stopOpenCVStream: () =>
+    fetch('/cv/stream/stop', { method: 'POST' }).then((r) => r.json()),
+  getOpenCVStreamStatus: () =>
+    fetch('/cv/stream/status').then((r) => r.json()).catch(() => ({ success: false })),
 
   // Causes
   getCauses: () => request('/causes'),

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import {
   Coins,
@@ -18,10 +18,12 @@ import {
   ShieldCheck,
   X,
   Sparkles,
-  Database
+  Database,
+  Smartphone
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useNotification } from '../context/NotificationContext';
+import ConnectScannerModal from '../components/ConnectScannerModal';
 
 // Master Currency & Coin denominations specification (all zero counts baseline)
 const DEFAULT_DENOMINATIONS = [
@@ -40,33 +42,35 @@ const DEFAULT_DENOMINATIONS = [
   { id: 'c1',   name: '₹1 Coin',   value: 1,   type: 'coin', color: '#cbd5e1', daily: 0, weekly: 0, monthly: 0, yearly: 0 }
 ];
 
-export default function CountingDashboard() {
+export default function CountingDashboard({ onOpenScanner }) {
   const { notify, confirmAction } = useNotification();
 
   const [denominations, setDenominations] = useState(DEFAULT_DENOMINATIONS);
   const [activePeriod, setActivePeriod] = useState('all'); // 'all' | 'daily' | 'weekly' | 'monthly' | 'yearly'
   const [typeFilter, setTypeFilter] = useState('all'); // 'all' | 'note' | 'coin'
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showScannerModal, setShowScannerModal] = useState(false);
   const [modalPeriod, setModalPeriod] = useState('daily');
   const [entryCounts, setEntryCounts] = useState({});
   const [entryMode, setEntryMode] = useState('add'); // 'add' | 'set'
   const [isDbSynced, setIsDbSynced] = useState(false);
+  const prevTotalAmountRef = useRef(null);
 
-  // Sync strictly with MySQL Database on mount
+  // Background Live Synchronization: Poll every 3 seconds to pick up mobile camera scans automatically
   useEffect(() => {
-    // Clear any stale local dummy data from old versions
-    localStorage.removeItem('sdp_counting_data');
-
-    async function fetchFromDb() {
+    const pollInterval = setInterval(async () => {
       try {
         const res = await api.getCashDenominations();
         if (res?.success && Array.isArray(res.denominations) && res.denominations.length > 0) {
+          let currentDailyTotal = 0;
           const merged = DEFAULT_DENOMINATIONS.map((def) => {
             const fromDb = res.denominations.find((x) => x.id === def.id);
             if (fromDb) {
+              const dailyCount = Number(fromDb.daily) || 0;
+              currentDailyTotal += dailyCount * def.value;
               return {
                 ...def,
-                daily: Number(fromDb.daily) || 0,
+                daily: dailyCount,
                 weekly: Number(fromDb.weekly) || 0,
                 monthly: Number(fromDb.monthly) || 0,
                 yearly: Number(fromDb.yearly) || 0
@@ -74,6 +78,49 @@ export default function CountingDashboard() {
             }
             return def;
           });
+
+          // Check if new notes arrived from hardware scanner
+          if (prevTotalAmountRef.current !== null && currentDailyTotal > prevTotalAmountRef.current) {
+            const diff = currentDailyTotal - prevTotalAmountRef.current;
+            notify.success(`+₹${diff} banknote deposited via Mobile Camera Scanner!`, 'Camera Hardware Credit');
+            try {
+              confetti({ particleCount: 40, spread: 65, origin: { y: 0.6 } });
+            } catch (e) {}
+          }
+          prevTotalAmountRef.current = currentDailyTotal;
+          setDenominations(merged);
+        }
+      } catch (err) {}
+    }, 1200);
+
+    return () => clearInterval(pollInterval);
+  }, []);
+
+  // Sync strictly with MySQL Database on mount
+  useEffect(() => {
+    localStorage.removeItem('sdp_counting_data');
+
+    async function fetchFromDb() {
+      try {
+        const res = await api.getCashDenominations();
+        if (res?.success && Array.isArray(res.denominations) && res.denominations.length > 0) {
+          let initialDailyTotal = 0;
+          const merged = DEFAULT_DENOMINATIONS.map((def) => {
+            const fromDb = res.denominations.find((x) => x.id === def.id);
+            if (fromDb) {
+              const dailyCount = Number(fromDb.daily) || 0;
+              initialDailyTotal += dailyCount * def.value;
+              return {
+                ...def,
+                daily: dailyCount,
+                weekly: Number(fromDb.weekly) || 0,
+                monthly: Number(fromDb.monthly) || 0,
+                yearly: Number(fromDb.yearly) || 0
+              };
+            }
+            return def;
+          });
+          prevTotalAmountRef.current = initialDailyTotal;
           setDenominations(merged);
           setIsDbSynced(true);
         }
@@ -83,18 +130,6 @@ export default function CountingDashboard() {
     }
     fetchFromDb();
   }, []);
-
-  // Save changes to MySQL backend
-  useEffect(() => {
-    if (!isDbSynced) return;
-    try {
-      api.updateCashDenominations(denominations)
-        .then(() => setIsDbSynced(true))
-        .catch(() => setIsDbSynced(false));
-    } catch (e) {
-      console.error(e);
-    }
-  }, [denominations]);
 
   // Aggregate Calculations
   const totals = useMemo(() => {
@@ -133,8 +168,8 @@ export default function CountingDashboard() {
   // Handle count change from Add modal
   const handleSaveCounts = (e) => {
     e.preventDefault();
-    setDenominations((prev) =>
-      prev.map((item) => {
+    setDenominations((prev) => {
+      const next = prev.map((item) => {
         const added = Number(entryCounts[item.id]) || 0;
         if (added === 0) return item;
 
@@ -155,8 +190,10 @@ export default function CountingDashboard() {
           ...item,
           [modalPeriod]: nextVal
         };
-      })
-    );
+      });
+      api.updateCashDenominations(next).catch(() => {});
+      return next;
+    });
 
     setEntryCounts({});
     setShowAddModal(false);
@@ -173,8 +210,8 @@ export default function CountingDashboard() {
   // Quick increment/decrement helper for tactile card buttons
   const quickUpdateCount = (id, delta) => {
     const targetPeriod = activePeriod === 'all' ? 'daily' : activePeriod;
-    setDenominations((prev) =>
-      prev.map((item) => {
+    setDenominations((prev) => {
+      const next = prev.map((item) => {
         if (item.id !== id) return item;
         const current = Number(item[targetPeriod]) || 0;
         const nextVal = Math.max(0, current + delta);
@@ -191,8 +228,10 @@ export default function CountingDashboard() {
           ...item,
           [targetPeriod]: nextVal
         };
-      })
-    );
+      });
+      api.updateCashDenominations(next).catch(() => {});
+      return next;
+    });
   };
 
   // Reset to seed figures with bespoke Temple Confirmation Modal
@@ -340,19 +379,19 @@ export default function CountingDashboard() {
       <div
         className="designer-card"
         style={{
-          padding: '24px 30px',
+          padding: '20px 22px',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
           flexWrap: 'wrap',
-          gap: '20px'
+          gap: '16px'
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '18px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0, flex: '1 1 280px' }}>
           <div
             style={{
-              width: '56px',
-              height: '56px',
+              width: '50px',
+              height: '50px',
               borderRadius: '14px',
               background: 'linear-gradient(135deg, var(--gold-primary) 0%, var(--gold-hover) 100%)',
               display: 'flex',
@@ -363,11 +402,11 @@ export default function CountingDashboard() {
               flexShrink: 0
             }}
           >
-            <Coins size={30} strokeWidth={2.4} />
+            <Coins size={26} strokeWidth={2.4} />
           </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <h1 style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--text-primary)', margin: 0, letterSpacing: '-0.02em' }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <h1 style={{ fontSize: 'clamp(1.1rem, 2.2vw, 1.45rem)', fontWeight: 800, color: 'var(--text-primary)', margin: 0, letterSpacing: '-0.02em' }}>
                 Cash & Denomination Counting Ledger
               </h1>
               {isDbSynced && (
@@ -391,7 +430,7 @@ export default function CountingDashboard() {
                 </span>
               )}
             </div>
-            <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px', marginTop: '5px' }}>
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px', marginTop: '5px', flexWrap: 'wrap' }}>
               <Calendar size={15} color="var(--gold-primary)" />
               <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{currentDateStr}</span>
               <span>•</span>
@@ -402,6 +441,28 @@ export default function CountingDashboard() {
 
         {/* Action Buttons */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }} className="no-print">
+          <button
+            onClick={() => setShowScannerModal(true)}
+            style={{
+              background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+              color: '#ffffff',
+              border: 'none',
+              padding: '10px 18px',
+              borderRadius: '10px',
+              fontWeight: 800,
+              fontSize: '0.88rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              cursor: 'pointer',
+              boxShadow: '0 4px 14px rgba(16, 185, 129, 0.35)',
+              transition: 'all 0.15s ease'
+            }}
+          >
+            <Smartphone size={18} />
+            <span>Connect Mobile Scanner</span>
+          </button>
+
           <button
             onClick={() => setShowAddModal(true)}
             className="btn-gold"
@@ -438,7 +499,7 @@ export default function CountingDashboard() {
       </div>
 
       {/* 2. Four Master Period Cards in Balanced Adaptive Theme */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '20px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))', gap: '16px' }}>
         {[
           {
             key: 'daily',
@@ -599,7 +660,7 @@ export default function CountingDashboard() {
         </div>
 
         {/* Currency Type Filter */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <span style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-gold)', textTransform: 'uppercase', letterSpacing: '0.04em', marginRight: '6px' }}>
             Currency Type:
           </span>
@@ -612,13 +673,13 @@ export default function CountingDashboard() {
               key={tab.id}
               onClick={() => setTypeFilter(tab.id)}
               style={{
-                padding: '7px 16px',
+                padding: '7px 14px',
                 borderRadius: '10px',
                 border: typeFilter === tab.id ? '1px solid var(--blue)' : '1px solid var(--border-color)',
                 background: typeFilter === tab.id ? 'var(--blue)' : 'var(--bg-subbox)',
                 color: typeFilter === tab.id ? '#ffffff' : 'var(--text-secondary)',
                 fontWeight: typeFilter === tab.id ? 800 : 600,
-                fontSize: '0.84rem',
+                fontSize: '0.82rem',
                 cursor: 'pointer',
                 transition: 'all 0.15s ease'
               }}
@@ -630,7 +691,7 @@ export default function CountingDashboard() {
       </div>
 
       {/* 4. Currency Cards Grid: Banknotes & Coins */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: '20px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))', gap: '18px' }}>
         {filteredList.map((item) => {
           return (
             <div
@@ -689,17 +750,7 @@ export default function CountingDashboard() {
               </div>
 
               {/* 4 Periods Breakdown Matrix */}
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: activePeriod === 'all' ? 'repeat(4, 1fr)' : '1fr',
-                  gap: '8px',
-                  background: 'var(--bg-subbox)',
-                  padding: '14px',
-                  borderRadius: '14px',
-                  border: '1px solid var(--border-color)'
-                }}
-              >
+              <div className={`period-matrix ${activePeriod !== 'all' ? 'period-matrix-single' : ''}`}>
                 {/* Daily */}
                 {(activePeriod === 'all' || activePeriod === 'daily') && (
                   <div style={{ textAlign: 'center', padding: '4px' }}>
@@ -715,7 +766,7 @@ export default function CountingDashboard() {
 
                 {/* Weekly */}
                 {(activePeriod === 'all' || activePeriod === 'weekly') && (
-                  <div style={{ textAlign: 'center', padding: '4px', borderLeft: activePeriod === 'all' ? '1px solid var(--border-color)' : 'none' }}>
+                  <div className={activePeriod === 'all' ? 'period-cell-bordered' : ''} style={{ textAlign: 'center', padding: '4px' }}>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>Weekly</div>
                     <div style={{ fontSize: '1.08rem', fontWeight: 800, color: 'var(--text-primary)', margin: '4px 0' }}>
                       {(item.weekly || 0).toLocaleString('en-IN')}
@@ -728,7 +779,7 @@ export default function CountingDashboard() {
 
                 {/* Monthly */}
                 {(activePeriod === 'all' || activePeriod === 'monthly') && (
-                  <div style={{ textAlign: 'center', padding: '4px', borderLeft: activePeriod === 'all' ? '1px solid var(--border-color)' : 'none' }}>
+                  <div className={activePeriod === 'all' ? 'period-cell-bordered' : ''} style={{ textAlign: 'center', padding: '4px' }}>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>Monthly</div>
                     <div style={{ fontSize: '1.08rem', fontWeight: 800, color: 'var(--text-primary)', margin: '4px 0' }}>
                       {(item.monthly || 0).toLocaleString('en-IN')}
@@ -741,7 +792,7 @@ export default function CountingDashboard() {
 
                 {/* Yearly */}
                 {(activePeriod === 'all' || activePeriod === 'yearly') && (
-                  <div style={{ textAlign: 'center', padding: '4px', borderLeft: activePeriod === 'all' ? '1px solid var(--border-color)' : 'none' }}>
+                  <div className={activePeriod === 'all' ? 'period-cell-bordered' : ''} style={{ textAlign: 'center', padding: '4px' }}>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>Yearly</div>
                     <div style={{ fontSize: '1.08rem', fontWeight: 800, color: 'var(--text-primary)', margin: '4px 0' }}>
                       {(item.yearly || 0).toLocaleString('en-IN')}
@@ -761,7 +812,8 @@ export default function CountingDashboard() {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  gap: '6px'
+                  flexWrap: 'wrap',
+                  gap: '8px'
                 }}
               >
                 <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: 700 }}>
@@ -809,7 +861,7 @@ export default function CountingDashboard() {
       </div>
 
       {/* 5. Sub-Totals & Grand Consolidated Totals Summary Bar */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '20px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))', gap: '18px' }}>
         {/* Notes Subtotal */}
         <div
           className="designer-card"
@@ -1020,9 +1072,9 @@ export default function CountingDashboard() {
             </div>
 
             {/* Modal Form */}
-            <form onSubmit={handleSaveCounts} style={{ padding: '26px 28px' }}>
+            <form onSubmit={handleSaveCounts} style={{ padding: '20px 22px' }}>
               {/* Target Period & Mode Switcher */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '22px' }}>
+              <div className="responsive-2col" style={{ marginBottom: '20px' }}>
                 <div>
                   <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '8px' }}>
                     Target Counting Period
@@ -1085,7 +1137,7 @@ export default function CountingDashboard() {
                 <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--text-gold)', marginBottom: '12px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                   Enter Pieces Counted per Denomination:
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px' }}>
+                <div className="responsive-2col" style={{ gap: '10px' }}>
                   {denominations.map((item) => (
                     <div
                       key={item.id}
@@ -1153,6 +1205,15 @@ export default function CountingDashboard() {
           </div>
         </div>
       )}
+      {/* Connect Mobile Hardware Scanner Modal */}
+      <ConnectScannerModal
+        isOpen={showScannerModal}
+        onClose={() => setShowScannerModal(false)}
+        onLaunchLocalScanner={() => {
+          setShowScannerModal(false);
+          if (onOpenScanner) onOpenScanner();
+        }}
+      />
     </div>
   );
 }

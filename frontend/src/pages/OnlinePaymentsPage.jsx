@@ -285,12 +285,12 @@ export default function OnlinePaymentsPage() {
       <div
         className="designer-card"
         style={{
-          padding: '24px 30px',
+          padding: 'clamp(16px, 3vw, 24px) clamp(16px, 3vw, 30px)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
           flexWrap: 'wrap',
-          gap: '18px'
+          gap: '16px'
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
@@ -311,10 +311,10 @@ export default function OnlinePaymentsPage() {
             <QrCode size={28} strokeWidth={2.4} />
           </div>
           <div>
-            <h1 style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--text-primary)', margin: 0, letterSpacing: '-0.02em' }}>
+            <h1 style={{ fontSize: 'clamp(1.12rem, 3vw, 1.45rem)', fontWeight: 800, color: 'var(--text-primary)', margin: 0, letterSpacing: '-0.02em' }}>
               Online Payments & Digital Donation Ledger
             </h1>
-            <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px 8px', marginTop: '4px' }}>
               <span>Instant Dynamic UPI QR Code, Card & Net Banking Gateway</span>
               <span>•</span>
               <span style={{ color: 'var(--emerald)', fontWeight: 700 }}>Section 80G Tax Exemption Receipts</span>
@@ -387,7 +387,7 @@ export default function OnlinePaymentsPage() {
       </div>
 
       {/* 2. Top 4 Metric Cards in Balanced Adaptive Theme */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '18px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '16px' }}>
         {/* Total Online Inflow */}
         <div className="designer-card" style={{ padding: '22px', borderLeft: '4px solid var(--blue)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
@@ -474,7 +474,7 @@ export default function OnlinePaymentsPage() {
         }}
       >
         {/* Search */}
-        <div style={{ position: 'relative', minWidth: '280px', flex: '1 1 300px' }}>
+        <div style={{ position: 'relative', minWidth: 'min(100%, 240px)', flex: '1 1 260px' }}>
           <Search size={16} color="var(--text-muted)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
           <input
             type="text"
@@ -487,10 +487,10 @@ export default function OnlinePaymentsPage() {
         </div>
 
         {/* Filters */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: '1 1 260px' }}>
           <select
             className="custom-select"
-            style={{ height: '38px', padding: '6px 12px', fontSize: '0.82rem' }}
+            style={{ height: '38px', padding: '6px 12px', fontSize: '0.82rem', flex: '1 1 150px' }}
             value={methodFilter}
             onChange={(e) => setMethodFilter(e.target.value)}
           >
@@ -502,7 +502,7 @@ export default function OnlinePaymentsPage() {
 
           <select
             className="custom-select"
-            style={{ height: '38px', padding: '6px 12px', fontSize: '0.82rem' }}
+            style={{ height: '38px', padding: '6px 12px', fontSize: '0.82rem', flex: '1 1 150px' }}
             value={causeFilter}
             onChange={(e) => setCauseFilter(e.target.value)}
           >
@@ -524,7 +524,7 @@ export default function OnlinePaymentsPage() {
           padding: 0
         }}
       >
-        <div style={{ padding: '18px 22px', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
           <div>
             <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
               Online Payment Transaction Ledger
@@ -538,7 +538,7 @@ export default function OnlinePaymentsPage() {
           </span>
         </div>
 
-        <div style={{ overflowX: 'auto' }}>
+        <div className="table-scroll-container">
           <table className="custom-table" style={{ width: '100%', minWidth: '950px' }}>
             <thead>
               <tr>

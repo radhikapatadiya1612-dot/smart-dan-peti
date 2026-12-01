@@ -1,23 +1,82 @@
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const path = require('path');
 const readline = require('readline');
 const net = require('net');
 const fs = require('fs');
+const os = require('os');
 
 const envPath = path.join(__dirname, 'backend', '.env');
 if (fs.existsSync(envPath)) {
-  require('dotenv').config({ path: envPath });
+  try {
+    const dotenvPath = path.join(__dirname, 'backend', 'node_modules', 'dotenv');
+    require(fs.existsSync(dotenvPath) ? dotenvPath : 'dotenv').config({ path: envPath });
+  } catch (e) {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx > 0) {
+        const key = trimmed.slice(0, eqIdx).trim();
+        const val = trimmed.slice(eqIdx + 1).trim().replace(/^['"]|['"]$/g, '');
+        if (!(key in process.env)) process.env[key] = val;
+      }
+    }
+  }
 }
 
 const dbHost = process.env.DB_HOST || 'sql.freedb.tech';
 const dbPort = process.env.DB_PORT || '3306';
 const dbName = process.env.DB_NAME || 'freedb_T8zrBxcy';
 
+// Ensure any old tunnel file is removed (runs purely on Local Wi-Fi)
+try {
+  const staleTunnel = path.join(__dirname, 'backend', 'tunnel_url.txt');
+  if (fs.existsSync(staleTunnel)) fs.unlinkSync(staleTunnel);
+} catch (e) {}
+
+function getActiveLocalIp() {
+  const interfaces = os.networkInterfaces();
+  const candidates = [];
+  for (const name of Object.keys(interfaces)) {
+    const lowerName = name.toLowerCase();
+    if (lowerName.includes('vmware') || lowerName.includes('virtual') || lowerName.includes('vbox') || lowerName.includes('wsl') || lowerName.includes('bluetooth') || lowerName.includes('loopback')) {
+      continue;
+    }
+    for (const iface of interfaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        const ip = iface.address;
+        if (ip.startsWith('169.254.')) continue;
+        let priority = 1;
+        if (lowerName.includes('wi-fi') || lowerName.includes('wlan') || lowerName.includes('wireless')) priority = 10;
+        else if (lowerName.includes('ethernet') || lowerName.includes('eth')) priority = 8;
+        else if (ip.startsWith('192.168.') || ip.startsWith('10.')) priority = 5;
+        candidates.push({ ip, priority });
+      }
+    }
+  }
+  candidates.sort((a, b) => b.priority - a.priority);
+  return candidates[0]?.ip || '127.0.0.1';
+}
+
+const localIp = getActiveLocalIp();
+
+// Ensure local Root CA + IP-SAN SSL certificate matches current active Wi-Fi IP
+try {
+  execFileSync('python', [path.join(__dirname, 'cv_backend', 'generate_certs.py')], { stdio: 'inherit' });
+} catch (e) {
+  console.warn('[SSL Notice] Could not run certificate generator:', e.message);
+}
+
 console.log('\x1b[33m====================================================\x1b[0m');
-console.log('\x1b[1m\x1b[36m  🚀 Starting Smart Dan Peti Full-Stack Development\x1b[0m');
-console.log('  • Backend API  : \x1b[32mhttp://localhost:5000\x1b[0m');
-console.log('  • Frontend App : \x1b[32mhttp://localhost:5174\x1b[0m');
-console.log(`  • Database     : \x1b[32mMySQL (${dbHost}:${dbPort} / ${dbName})\x1b[0m`);
+console.log('\x1b[1m\x1b[36m  🚀 Smart Dan Peti HTTPS + Flask/OpenCV\x1b[0m');
+console.log('  • Localhost Web App : \x1b[32mhttps://localhost:5174\x1b[0m');
+console.log(`  • Local Wi-Fi App   : \x1b[32mhttps://${localIp}:5174\x1b[0m`);
+console.log(`  • Mobile Scanner LAN: \x1b[1m\x1b[33mhttps://${localIp}:5174/scanner\x1b[0m`);
+console.log(`  • Mobile CA Cert URL: \x1b[36mhttp://${localIp}:5005/cv/ca-cert\x1b[0m`);
+console.log(`  • Node Backend API  : \x1b[32mhttp://${localIp}:5000/api\x1b[0m`);
+console.log(`  • Flask + OpenCV CV : \x1b[32mhttp://${localIp}:5005/cv/health\x1b[0m`);
+console.log(`  • Database          : \x1b[32mMySQL (${dbHost}:${dbPort} / ${dbName})\x1b[0m`);
 console.log('\x1b[33m====================================================\x1b[0m\n');
 
 const isWin = process.platform === 'win32';
@@ -87,12 +146,12 @@ function ensureMysql(callback) {
   });
 }
 
-function startProcess(name, colorPrefix, cmd, args, cwd) {
+function startProcess(name, colorPrefix, cmd, args, cwd, useShell = true) {
   const child = spawn(cmd, args, {
     cwd,
-    shell: isWin,
-    stdio: ['inherit', 'pipe', 'pipe'],
-    env: { ...process.env, FORCE_COLOR: '1' }
+    shell: useShell ? isWin : false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, FORCE_COLOR: '1', PYTHONUNBUFFERED: '1' }
   });
 
   if (child.stdout) {
@@ -110,7 +169,7 @@ function startProcess(name, colorPrefix, cmd, args, cwd) {
   }
 
   child.on('error', (err) => {
-    console.error(`${colorPrefix} Failed to start:`, err);
+    console.error(`${colorPrefix} Failed to start:`, err.message);
   });
 
   child.on('close', (code) => {
@@ -125,10 +184,19 @@ function startProcess(name, colorPrefix, cmd, args, cwd) {
 ensureMysql(() => {
   const backendProcess = startProcess(
     'backend',
-    '\x1b[36m[BACKEND]\x1b[0m',
+    '\x1b[36m[NODE-API]\x1b[0m',
     npmCmd,
     ['run', 'dev'],
     path.join(__dirname, 'backend')
+  );
+
+  const cvProcess = startProcess(
+    'cv_backend',
+    '\x1b[32m[FLASK-CV]\x1b[0m',
+    'python',
+    ['app.py'],
+    path.join(__dirname, 'cv_backend'),
+    false
   );
 
   const frontendProcess = startProcess(
@@ -148,9 +216,11 @@ ensureMysql(() => {
     try {
       if (isWin) {
         if (backendProcess.pid) spawn('taskkill', ['/pid', backendProcess.pid, '/f', '/t']);
+        if (cvProcess.pid) spawn('taskkill', ['/pid', cvProcess.pid, '/f', '/t']);
         if (frontendProcess.pid) spawn('taskkill', ['/pid', frontendProcess.pid, '/f', '/t']);
       } else {
         backendProcess.kill('SIGTERM');
+        cvProcess.kill('SIGTERM');
         frontendProcess.kill('SIGTERM');
       }
     } catch (e) {}

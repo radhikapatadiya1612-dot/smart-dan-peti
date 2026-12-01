@@ -1,4 +1,30 @@
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
+const QRCode = require('qrcode');
 const { pool } = require('../config/db');
+
+const VALID_DENOMINATIONS = [10, 20, 50, 100, 200, 500];
+const DENOM_ID_MAP = {
+  500: 'n500',
+  200: 'n200',
+  100: 'n100',
+  50: 'n50',
+  20: 'n20',
+  10: 'n10'
+};
+const DENOM_COLOR_MAP = {
+  500: '#3b82f6',
+  200: '#f59e0b',
+  100: '#a855f7',
+  50: '#10b981',
+  20: '#ec4899',
+  10: '#06b6d4'
+};
+
+// In-memory sliding window for debounce & replay guard
+const recentScanCache = new Map();
+const DEBOUNCE_WINDOW_MS = 450; // Short hardware-level floor; conveyor exit gate assigns unique scan_token per physical note
 
 async function getPendingDetections(req, res) {
   try {
@@ -140,6 +166,20 @@ async function approveDetection(req, res) {
       );
     }
 
+    // 3b. Update cash_denominations
+    const denomId = DENOM_ID_MAP[finalAmount] || 'n500';
+    const denomColor = DENOM_COLOR_MAP[finalAmount] || '#3b82f6';
+    await connection.query(
+      `INSERT INTO cash_denominations (id, name, value, type, color, daily, weekly, monthly, yearly)
+       VALUES (?, ?, ?, 'note', ?, 1, 1, 1, 1)
+       ON DUPLICATE KEY UPDATE 
+         daily = daily + 1,
+         weekly = weekly + 1,
+         monthly = monthly + 1,
+         yearly = yearly + 1`,
+      [denomId, `₹${finalAmount} Note`, finalAmount, denomColor]
+    );
+
     // 4. Mark detection as APPROVED
     await connection.query(
       `UPDATE pending_detections 
@@ -208,9 +248,375 @@ async function rejectDetection(req, res) {
   }
 }
 
+async function handleCameraScan(req, res) {
+  let connection = null;
+  try {
+    const {
+      denomination,
+      confidence = 0.90,
+      box_id = 1,
+      cause_id = 1,
+      device_id = 'MOBILE_CAMERA_01',
+      device_label = 'Smartphone Camera Scanner',
+      scan_token,
+      notes,
+      serial_snippet
+    } = req.body;
+
+    const denom = parseInt(denomination, 10);
+    if (!VALID_DENOMINATIONS.includes(denom)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid banknote denomination ₹${denomination}. Allowed values are ₹10, ₹20, ₹50, ₹100, ₹200, ₹500.`
+      });
+    }
+
+    const conf = Math.max(0, Math.min(1, parseFloat(confidence) || 0.90));
+    const boxId = parseInt(box_id, 10) || 1;
+    const causeId = parseInt(cause_id, 10) || 1;
+    const denomId = DENOM_ID_MAP[denom];
+    const denomColor = DENOM_COLOR_MAP[denom] || '#3b82f6';
+
+    // 1. Debounce and Duplicate check
+    const now = Date.now();
+    const cacheKey = `${device_id}_${denom}`;
+    const tokenKey = scan_token ? `token_${scan_token}` : null;
+
+    if (tokenKey && recentScanCache.has(tokenKey)) {
+      return res.status(200).json({
+        success: true,
+        duplicate: true,
+        message: 'Duplicate scan token detected; event safely ignored.',
+        denomination: denom
+      });
+    }
+
+    if (recentScanCache.has(cacheKey)) {
+      const lastTime = recentScanCache.get(cacheKey);
+      if (now - lastTime < DEBOUNCE_WINDOW_MS) {
+        return res.status(200).json({
+          success: true,
+          duplicate: true,
+          message: `Rapid duplicate scan debounced (${Math.round((DEBOUNCE_WINDOW_MS - (now - lastTime)) / 1000)}s cool-off remaining).`,
+          denomination: denom
+        });
+      }
+    }
+
+    // Set cache keys
+    recentScanCache.set(cacheKey, now);
+    if (tokenKey) recentScanCache.set(tokenKey, now);
+
+    // Garbage collect cache older than 15 seconds
+    if (recentScanCache.size > 200) {
+      for (const [k, time] of recentScanCache.entries()) {
+        if (now - time > 15000) recentScanCache.delete(k);
+      }
+    }
+
+    // 2. Fetch system settings for auto-approve threshold
+    let autoApproveThreshold = 0.85; // default
+    try {
+      const [settingsRows] = await pool.query('SELECT auto_approve_threshold FROM app_settings WHERE id = 1');
+      if (settingsRows.length > 0 && settingsRows[0].auto_approve_threshold) {
+        autoApproveThreshold = parseFloat(settingsRows[0].auto_approve_threshold);
+      }
+    } catch (e) {
+      // fallback to 0.85 if table not populated
+    }
+
+    const isAutoApproved = conf >= autoApproveThreshold;
+    const serialNumber = serial_snippet || `${Math.floor(1 + Math.random() * 9)}${String.fromCharCode(65 + Math.floor(Math.random() * 26))}${String.fromCharCode(65 + Math.floor(Math.random() * 26))} ${Math.floor(100000 + Math.random() * 900000)}`;
+    const receiptNumber = `SDP-CAM-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    const transactionId = `CAM-DET-${Date.now().toString().slice(-8)}`;
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    // Verify or auto-resolve box_id to ensure foreign key safety
+    let actualBoxId = null;
+    const [boxCheck] = await connection.query('SELECT id FROM smart_boxes WHERE id = ?', [boxId]);
+    if (boxCheck.length > 0) {
+      actualBoxId = boxCheck[0].id;
+    } else {
+      const [anyBox] = await connection.query('SELECT id FROM smart_boxes LIMIT 1');
+      if (anyBox.length > 0) {
+        actualBoxId = anyBox[0].id;
+      } else {
+        const [newBox] = await connection.query(
+          `INSERT INTO smart_boxes (id, box_uid, name, location, status, ip_address, battery_pct, current_cash_amount, fill_percentage, weight_kg, max_weight_kg)
+           VALUES (1, 'SDP-SANCTUM-01', 'Sanctum Sanctorum Dan Peti', 'Main Temple Sanctum', 'ONLINE', '192.168.1.101', 98, 0.00, 0, 0.00, 25.00)`
+        );
+        actualBoxId = newBox.insertId || 1;
+      }
+    }
+
+    // Verify or auto-resolve cause_id to ensure foreign key safety
+    let actualCauseId = null;
+    const [causeCheck] = await connection.query('SELECT id FROM causes WHERE id = ?', [causeId]);
+    if (causeCheck.length > 0) {
+      actualCauseId = causeCheck[0].id;
+    } else {
+      const [anyCause] = await connection.query('SELECT id FROM causes LIMIT 1');
+      if (anyCause.length > 0) {
+        actualCauseId = anyCause[0].id;
+      } else {
+        const [newCause] = await connection.query(
+          `INSERT INTO causes (id, name, code, tagline, description, target_amount, collected_amount, icon)
+           VALUES (1, 'Annadanam - Free Meals for Devotees', 'ANNADANAM', 'Daily community kitchen', 'Nutritious meals for devotees', 1000000.00, 0.00, 'Utensils')`
+        );
+        actualCauseId = newCause.insertId || 1;
+      }
+    }
+
+    if (isAutoApproved) {
+      // A. High-confidence detection: Instant auto-credit to ledger & box
+
+      // 1. Insert official donation record
+      await connection.query(
+        `INSERT INTO donations (
+          receipt_number, transaction_id, box_id, cause_id, donor_name,
+          amount, payment_method, payment_status, is_anonymous
+        ) VALUES (?, ?, ?, ?, 'Devotee (Mobile Optical Scan)', ?, 'CASH_BOX', 'COMPLETED', 1)`,
+        [receiptNumber, transactionId, actualBoxId, actualCauseId, denom]
+      );
+
+      // 2. Increment cash_denominations
+      await connection.query(
+        `INSERT INTO cash_denominations (id, name, value, type, color, daily, weekly, monthly, yearly)
+         VALUES (?, ?, ?, 'note', ?, 1, 1, 1, 1)
+         ON DUPLICATE KEY UPDATE 
+           daily = daily + 1,
+           weekly = weekly + 1,
+           monthly = monthly + 1,
+           yearly = yearly + 1`,
+        [denomId, `₹${denom} Note`, denom, denomColor]
+      );
+
+      // 3. Update smart box balance & weight
+      const [boxRows] = await connection.query('SELECT * FROM smart_boxes WHERE id = ?', [actualBoxId]);
+      if (boxRows.length > 0) {
+        const box = boxRows[0];
+        const newCash = parseFloat(box.current_cash_amount) + denom;
+        const addedWeight = 0.0012; // ~1.2 grams per Indian banknote
+        const newWeight = Math.min(parseFloat(box.max_weight_kg), parseFloat(box.weight_kg) + addedWeight);
+        const newFill = Math.min(100, Math.round((newWeight / parseFloat(box.max_weight_kg)) * 100));
+
+        await connection.query(
+          `UPDATE smart_boxes 
+           SET current_cash_amount = ?, weight_kg = ?, fill_percentage = ?, last_heartbeat = NOW()
+           WHERE id = ?`,
+          [newCash, newWeight.toFixed(2), newFill, actualBoxId]
+        );
+      }
+
+      // 4. Update cause fund
+      await connection.query(
+        'UPDATE causes SET collected_amount = collected_amount + ? WHERE id = ?',
+        [denom, actualCauseId]
+      );
+
+      // 5. Record approved pending_detections log for hardware audit trail
+      const [detResult] = await connection.query(
+        `INSERT INTO pending_detections (
+          box_id, detected_denomination, confidence_score, sensor_type,
+          mode, serial_number_snippet, status, cause_id, notes, reviewed_at
+        ) VALUES (?, ?, ?, 'MOBILE_CAMERA_AI', 'LIVE_HARDWARE', ?, 'APPROVED', ?, ?, NOW())`,
+        [
+          actualBoxId,
+          denom,
+          conf,
+          serialNumber,
+          actualCauseId,
+          notes || `Auto-approved: Optical scan matched ₹${denom} banknote (${Math.round(conf * 100)}% match). Captured via ${device_label}.`
+        ]
+      );
+
+      // 6. Record audit log
+      await connection.query(
+        `INSERT INTO audit_logs (user_name, action, entity_type, entity_id, details)
+         VALUES (?, 'CAMERA_NOTE_RECORDED', 'DONATION', ?, ?)`,
+        [
+          device_label,
+          receiptNumber,
+          `Mobile camera detected and credited ₹${denom} note into Box #${actualBoxId} (Confidence: ${Math.round(conf * 100)}%).`
+        ]
+      );
+
+      await connection.commit();
+
+      return res.status(201).json({
+        success: true,
+        status: 'APPROVED',
+        auto_approved: true,
+        denomination: denom,
+        amount: denom,
+        confidence: conf,
+        receipt_number: receiptNumber,
+        transaction_id: transactionId,
+        detection_id: detResult.insertId,
+        message: `₹${denom} banknote verified and credited to Dan Peti cash count!`
+      });
+
+    } else {
+      // B. Moderate / Borderline confidence: Send to Pending Review buffer
+      const [detResult] = await connection.query(
+        `INSERT INTO pending_detections (
+          box_id, detected_denomination, confidence_score, sensor_type,
+          mode, serial_number_snippet, status, cause_id, notes
+        ) VALUES (?, ?, ?, 'MOBILE_CAMERA_AI', 'LIVE_HARDWARE', ?, 'PENDING', ?, ?)`,
+        [
+          actualBoxId,
+          denom,
+          conf,
+          serialNumber,
+          actualCauseId,
+          notes || `Flagged for human review: Camera optical match ₹${denom} with ${Math.round(conf * 100)}% confidence (below ${Math.round(autoApproveThreshold * 100)}% auto-approval threshold).`
+        ]
+      );
+
+      await connection.commit();
+
+      return res.status(202).json({
+        success: true,
+        status: 'PENDING',
+        auto_approved: false,
+        denomination: denom,
+        confidence: conf,
+        detection_id: detResult.insertId,
+        message: `₹${denom} banknote captured (${Math.round(conf * 100)}% confidence). Sent to Pending Review for human confirmation.`
+      });
+    }
+
+  } catch (error) {
+    if (connection) await connection.rollback();
+    console.error('Error in handleCameraScan:', error);
+    return res.status(500).json({ success: false, message: 'Failed to process camera scan: ' + error.message });
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+function getActiveLocalIp() {
+  const interfaces = os.networkInterfaces();
+  const candidates = [];
+
+  for (const name of Object.keys(interfaces)) {
+    const lowerName = name.toLowerCase();
+    if (
+      lowerName.includes('vmware') ||
+      lowerName.includes('virtual') ||
+      lowerName.includes('vbox') ||
+      lowerName.includes('wsl') ||
+      lowerName.includes('bluetooth') ||
+      lowerName.includes('loopback')
+    ) {
+      continue;
+    }
+
+    for (const iface of interfaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        const ip = iface.address;
+        if (ip.startsWith('169.254.')) continue;
+
+        let priority = 1;
+        if (lowerName.includes('wi-fi') || lowerName.includes('wlan') || lowerName.includes('wireless')) {
+          priority = 10;
+        } else if (lowerName.includes('ethernet') || lowerName.includes('eth')) {
+          priority = 8;
+        } else if (ip.startsWith('192.168.') || ip.startsWith('10.')) {
+          priority = 5;
+        }
+
+        candidates.push({ ip, priority });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.priority - a.priority);
+  if (candidates.length > 0) {
+    return candidates[0].ip;
+  }
+
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('169.254.')) {
+        return iface.address;
+      }
+    }
+  }
+
+  return '127.0.0.1';
+}
+
+async function getScannerPairInfo(req, res) {
+  try {
+    const hostIp = getActiveLocalIp();
+    const frontendPort = 5174;
+    const scannerUrlHttps = `https://${hostIp}:${frontendPort}/scanner`;
+    const caCertUrl = `http://${hostIp}:5005/cv/ca-cert`;
+
+    // Extract client IP cleanly (helpful to pre-fill Mobile Wi-Fi IP Camera stream URL)
+    const rawRemote = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '';
+    const clientIp = String(rawRemote).split(',')[0].trim().replace(/^::ffff:/, '');
+
+    const qrDataUrl = await QRCode.toDataURL(scannerUrlHttps, {
+      margin: 2,
+      width: 280,
+      color: { dark: '#1e293b', light: '#ffffff' }
+    });
+
+    const caQrDataUrl = await QRCode.toDataURL(caCertUrl, {
+      margin: 2,
+      width: 180,
+      color: { dark: '#0f172a', light: '#ffffff' }
+    });
+
+    let boxes = [];
+    try {
+      const [boxRows] = await pool.query('SELECT id, box_uid, name, location, status FROM smart_boxes ORDER BY id ASC');
+      boxes = boxRows;
+    } catch (e) {
+      boxes = [{ id: 1, box_uid: 'SDP-SANCTUM-01', name: 'Sanctum Sanctorum Dan Peti', location: 'Main Temple' }];
+    }
+
+    let causes = [];
+    try {
+      const [causeRows] = await pool.query('SELECT id, name, code FROM causes WHERE is_active = 1 ORDER BY id ASC');
+      causes = causeRows;
+    } catch (e) {
+      causes = [{ id: 1, name: 'Annadanam - Free Meals for Devotees', code: 'ANNADANAM' }];
+    }
+
+    return res.json({
+      success: true,
+      host_ip: hostIp,
+      client_ip: (clientIp && clientIp !== '127.0.0.1' && clientIp !== '::1') ? clientIp : '',
+      scanner_url: scannerUrlHttps,
+      local_scanner_url: scannerUrlHttps,
+      ca_cert_url: caCertUrl,
+      ca_qr_code: caQrDataUrl,
+      cv_api_url: `http://${hostIp}:5005/cv`,
+      qr_code: qrDataUrl,
+      local_qr_code: qrDataUrl,
+      boxes,
+      causes,
+      default_box_id: boxes[0]?.id || 1,
+      default_cause_id: causes[0]?.id || 1,
+      auto_approve_threshold: 0.85,
+      supported_denominations: [500, 200, 100, 50, 20, 10]
+    });
+  } catch (error) {
+    console.error('Error generating scanner pair info:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
 module.exports = {
   getPendingDetections,
   simulateDetection,
   approveDetection,
-  rejectDetection
+  rejectDetection,
+  handleCameraScan,
+  getScannerPairInfo
 };

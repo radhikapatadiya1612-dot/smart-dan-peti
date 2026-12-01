@@ -115,12 +115,12 @@ export default function AdminAuthPage({ onLoginSuccess }) {
     <div
       style={{
         minHeight: '100vh',
-        width: '100vw',
+        width: '100%',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         background: 'radial-gradient(ellipse 90% 80% at 50% -10%, var(--gold-card-bg) 0%, var(--bg-primary) 70%, var(--bg-secondary) 100%)',
-        padding: '24px',
+        padding: 'clamp(12px, 3vw, 24px)',
         color: 'var(--text-primary)',
         position: 'relative',
         overflow: 'hidden'
@@ -148,7 +148,7 @@ export default function AdminAuthPage({ onLoginSuccess }) {
         />
 
         {/* Header with Temple Emblem & Admin Security Badge */}
-        <div style={{ textAlign: 'center', padding: '32px 32px 18px' }}>
+        <div style={{ textAlign: 'center', padding: 'clamp(20px, 4vw, 32px) clamp(16px, 4vw, 32px) 18px' }}>
           <div
             style={{
               width: '60px',

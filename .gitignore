@@ -8,6 +8,9 @@ frontend/.env
 *.log
 dist/
 dist-ssr/
+certs/
+__pycache__/
+*.pyc
 .vscode/
 .idea/
 .DS_Store
