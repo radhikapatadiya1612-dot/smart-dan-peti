@@ -1,0 +1,7 @@
+python-interpreter-path = "C:/Users/rudra/AppData/Local/Python/pythoncore-3.14-64/python.exe"
+site-package-path = [
+  "C:/Users/rudra/AppData/Local/Python/pythoncore-3.14-64/Lib/site-packages"
+]
+search-path = ["cv_backend"]
+python-version = "3.14"
+python-platform = "windows"

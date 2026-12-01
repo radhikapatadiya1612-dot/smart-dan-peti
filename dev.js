@@ -61,9 +61,63 @@ function getActiveLocalIp() {
 
 const localIp = getActiveLocalIp();
 
+const isWin = process.platform === 'win32';
+const npmCmd = isWin ? 'npm.cmd' : 'npm';
+
+/**
+ * Resolve a working Python executable (skipping Windows Store AppExecutionAlias stubs)
+ * and preferring interpreters that already have Flask + OpenCV installed.
+ */
+function resolvePythonExecutable() {
+  const candidates = [];
+  if (process.env.PYTHON) candidates.push(process.env.PYTHON);
+
+  const venvRelPaths = isWin
+    ? [
+        path.join('cv_backend', '.venv', 'Scripts', 'python.exe'),
+        path.join('.venv', 'Scripts', 'python.exe')
+      ]
+    : [
+        path.join('cv_backend', '.venv', 'bin', 'python'),
+        path.join('.venv', 'bin', 'python')
+      ];
+  for (const rel of venvRelPaths) {
+    const full = path.join(__dirname, rel);
+    if (fs.existsSync(full)) candidates.push(full);
+  }
+
+  if (isWin) {
+    const localPython = path.join(os.homedir(), 'AppData', 'Local', 'Python', 'bin', 'python.exe');
+    if (fs.existsSync(localPython)) candidates.push(localPython);
+    try {
+      const pyResolved = execFileSync('py', ['-3', '-c', 'import sys; print(sys.executable)'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore']
+      }).trim();
+      if (pyResolved) candidates.push(pyResolved);
+    } catch (e) {}
+  }
+
+  candidates.push('python3', 'python');
+
+  const probe = (args) => {
+    for (const cmd of candidates) {
+      try {
+        execFileSync(cmd, args, { stdio: 'ignore' });
+        return cmd;
+      } catch (e) {}
+    }
+    return null;
+  };
+
+  return probe(['-c', 'import flask, cv2, cryptography']) || probe(['-c', 'import sys']) || 'python';
+}
+
+const pythonCmd = resolvePythonExecutable();
+
 // Ensure local Root CA + IP-SAN SSL certificate matches current active Wi-Fi IP
 try {
-  execFileSync('python', [path.join(__dirname, 'cv_backend', 'generate_certs.py')], { stdio: 'inherit' });
+  execFileSync(pythonCmd, [path.join(__dirname, 'cv_backend', 'generate_certs.py')], { stdio: 'inherit' });
 } catch (e) {
   console.warn('[SSL Notice] Could not run certificate generator:', e.message);
 }
@@ -78,9 +132,6 @@ console.log(`  • Node Backend API  : \x1b[32mhttp://${localIp}:5000/api\x1b[0m
 console.log(`  • Flask + OpenCV CV : \x1b[32mhttp://${localIp}:5005/cv/health\x1b[0m`);
 console.log(`  • Database          : \x1b[32mMySQL (${dbHost}:${dbPort} / ${dbName})\x1b[0m`);
 console.log('\x1b[33m====================================================\x1b[0m\n');
-
-const isWin = process.platform === 'win32';
-const npmCmd = isWin ? 'npm.cmd' : 'npm';
 
 // Auto-check and start MySQL if using local XAMPP
 function ensureMysql(callback) {
@@ -193,7 +244,7 @@ ensureMysql(() => {
   const cvProcess = startProcess(
     'cv_backend',
     '\x1b[32m[FLASK-CV]\x1b[0m',
-    'python',
+    pythonCmd,
     ['app.py'],
     path.join(__dirname, 'cv_backend'),
     false

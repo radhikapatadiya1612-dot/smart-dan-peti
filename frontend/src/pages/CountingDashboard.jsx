@@ -56,9 +56,12 @@ export default function CountingDashboard({ onOpenScanner }) {
   const [isDbSynced, setIsDbSynced] = useState(false);
   const prevTotalAmountRef = useRef(null);
 
-  // Background Live Synchronization: Poll every 3 seconds to pick up mobile camera scans automatically
+  // Background Live Synchronization: Poll every 3 seconds without overlapping in-flight requests
   useEffect(() => {
+    let inFlight = false;
     const pollInterval = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await api.getCashDenominations();
         if (res?.success && Array.isArray(res.denominations) && res.denominations.length > 0) {
@@ -90,8 +93,11 @@ export default function CountingDashboard({ onOpenScanner }) {
           prevTotalAmountRef.current = currentDailyTotal;
           setDenominations(merged);
         }
-      } catch (err) {}
-    }, 1200);
+      } catch (err) {
+      } finally {
+        inFlight = false;
+      }
+    }, 3000);
 
     return () => clearInterval(pollInterval);
   }, []);

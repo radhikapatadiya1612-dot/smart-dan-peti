@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import requests
 from pathlib import Path
+from typing import Any
 from flask import Flask, request, jsonify, Response, send_file
 from flask_cors import CORS
 
@@ -22,7 +23,7 @@ detector = IndianCurrencyDetector()
 
 # Live VideoCapture Thread State (for USB webcam or Mobile IP Webcam stream over Wi-Fi)
 stream_lock = threading.Lock()
-stream_state = {
+stream_state: dict[str, Any] = {
     "running": False,
     "source": None,
     "box_id": 1,
@@ -44,7 +45,7 @@ stream_stop_event = threading.Event()
 stream_thread = None
 
 
-def decode_base64_image(b64_str: str):
+def decode_base64_image(b64_str: str | None):
     if not b64_str:
         return None
     if "," in b64_str:
@@ -55,7 +56,7 @@ def decode_base64_image(b64_str: str):
     return img
 
 
-def commit_scan_to_node(deposit_data: dict, box_id: int, cause_id: int, device_label: str):
+def commit_scan_to_node(deposit_data: dict, box_id: Any, cause_id: Any, device_label: str):
     """Posts verified OpenCV banknote detection to Express + MySQL backend."""
     try:
         payload = {
@@ -67,6 +68,7 @@ def commit_scan_to_node(deposit_data: dict, box_id: int, cause_id: int, device_l
             "device_label": device_label,
             "scan_token": deposit_data["scan_token"],
             "serial_snippet": deposit_data.get("serial_snippet"),
+            "currency_type": deposit_data.get("currency_type", "note"),
         }
         resp = requests.post(f"{NODE_API_URL}/detections/camera-scan", json=payload, timeout=12)
         if resp.ok:
@@ -124,7 +126,7 @@ def _stream_worker(source, box_id: int, cause_id: int):
                     info["recent_scans"] = info["recent_scans"][:20]
 
             hud_frame = detector.draw_hud(analysis)
-            _, jpg = cv2.imencode(".jpg", hud_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            _, jpg = cv2.imencode(".jpg", hud_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
 
             with stream_lock:
                 stream_state["latest_jpeg"] = jpg.tobytes()

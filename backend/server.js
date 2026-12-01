@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 
-const { testConnection } = require('./config/db');
+const { pool, testConnection } = require('./config/db');
 
 // Import routes
 const authRoutes = require('./routes/authRoutes');
@@ -75,6 +75,14 @@ function startServer(portToTry) {
     console.log('====================================================');
     await testConnection();
   });
+
+  const shutdown = async () => {
+    server.close();
+    try { await pool.end(); } catch (e) {}
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {

@@ -5,3 +5,4 @@ numpy>=1.26.0
 requests>=2.31.0
 cryptography>=42.0.0
 rapidocr-onnxruntime>=1.2.3
+ultralytics>=8.0.0

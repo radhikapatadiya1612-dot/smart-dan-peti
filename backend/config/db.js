@@ -11,34 +11,26 @@ const dbName = process.env.DB_NAME || 'freedb_T8zrBxcy';
 const dbPort = parseInt(process.env.DB_PORT || '3306', 10);
 const dbSsl = process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined;
 
-let pool;
-if (process.env.DATABASE_URL) {
-  pool = mysql.createPool({
-    uri: process.env.DATABASE_URL,
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0,
-    enableKeepAlive: true,
-    keepAliveInitialDelay: 0,
-    multipleStatements: true,
-    ssl: dbSsl
-  });
-} else {
-  pool = mysql.createPool({
-    host: dbHost,
-    user: dbUser,
-    password: dbPassword,
-    database: dbName,
-    port: dbPort,
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0,
-    enableKeepAlive: true,
-    keepAliveInitialDelay: 0,
-    multipleStatements: true,
-    ssl: dbSsl
-  });
-}
+const poolConfig = {
+  waitForConnections: true,
+  connectionLimit: 2,
+  maxIdle: 1,
+  idleTimeout: 10000,
+  queueLimit: 0,
+  multipleStatements: true,
+  ssl: dbSsl
+};
+
+const pool = process.env.DATABASE_URL
+  ? mysql.createPool({ uri: process.env.DATABASE_URL, ...poolConfig })
+  : mysql.createPool({
+      host: dbHost,
+      user: dbUser,
+      password: dbPassword,
+      database: dbName,
+      port: dbPort,
+      ...poolConfig
+    });
 
 /**
  * Initializes database tables and seed data from database/schema.sql if not present.

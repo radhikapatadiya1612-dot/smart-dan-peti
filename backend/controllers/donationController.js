@@ -318,13 +318,18 @@ async function generatePaymentQr(req, res) {
   }
 }
 
+let cachedDenominations = [];
+
 async function getCashDenominations(req, res) {
   try {
     const [rows] = await pool.query('SELECT * FROM cash_denominations ORDER BY type DESC, value DESC');
+    if (Array.isArray(rows) && rows.length > 0) {
+      cachedDenominations = rows;
+    }
     return res.json({ success: true, denominations: rows });
   } catch (error) {
-    console.error('Error querying cash_denominations:', error);
-    return res.status(500).json({ success: false, message: error.message });
+    console.warn('Warning querying cash_denominations (serving cached fallback):', error.message);
+    return res.json({ success: true, denominations: cachedDenominations, fallback: true });
   }
 }
 
@@ -360,6 +365,9 @@ async function updateCashDenominations(req, res) {
       }
     }
     const [rows] = await pool.query('SELECT * FROM cash_denominations ORDER BY type DESC, value DESC');
+    if (Array.isArray(rows) && rows.length > 0) {
+      cachedDenominations = rows;
+    }
     return res.json({ success: true, denominations: rows });
   } catch (error) {
     console.error('Error updating cash_denominations:', error);

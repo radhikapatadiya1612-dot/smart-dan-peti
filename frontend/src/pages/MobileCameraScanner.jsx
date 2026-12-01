@@ -30,7 +30,10 @@ const BANKNOTE_PROFILES = [
   { denomination: 100, name: '₹100 Note', colorHex: '#a855f7', borderHex: '#c084fc', bgBadge: 'rgba(168, 85, 247, 0.22)' },
   { denomination: 50,  name: '₹50 Note',  colorHex: '#06b6d4', borderHex: '#22d3ee', bgBadge: 'rgba(6, 182, 212, 0.22)' },
   { denomination: 20,  name: '₹20 Note',  colorHex: '#84cc16', borderHex: '#a3e635', bgBadge: 'rgba(132, 204, 22, 0.22)' },
-  { denomination: 10,  name: '₹10 Note',  colorHex: '#b45309', borderHex: '#d97706', bgBadge: 'rgba(180, 83, 9, 0.22)' }
+  { denomination: 10,  name: '₹10 Note',  colorHex: '#b45309', borderHex: '#d97706', bgBadge: 'rgba(180, 83, 9, 0.22)' },
+  { denomination: 5,   name: '₹5 Coin',   colorHex: '#38bdf8', borderHex: '#7dd3fc', bgBadge: 'rgba(56, 189, 248, 0.22)' },
+  { denomination: 2,   name: '₹2 Coin',   colorHex: '#94a3b8', borderHex: '#cbd5e1', bgBadge: 'rgba(148, 163, 184, 0.22)' },
+  { denomination: 1,   name: '₹1 Coin',   colorHex: '#cbd5e1', borderHex: '#e2e8f0', bgBadge: 'rgba(203, 213, 225, 0.22)' }
 ];
 
 const PROFILE_BY_DENOM = Object.fromEntries(BANKNOTE_PROFILES.map((p) => [p.denomination, p]));
@@ -113,6 +116,7 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
   const [isAnalyzingPhoto, setIsAnalyzingPhoto] = useState(false);
   const [showChromeFlagGuide, setShowChromeFlagGuide] = useState(false);
   const [copiedFlagUrl, setCopiedFlagUrl] = useState(false);
+  const [scanBanner, setScanBanner] = useState(null);
 
   // Refs
   const videoRef = useRef(null);
@@ -121,6 +125,8 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
   const streamRef = useRef(null);
   const wakeLockRef = useRef(null);
   const deviceIdRef = useRef('MOBILE_OPENCV_' + Math.random().toString(36).slice(2, 7));
+  const prevConveyorStateRef = useRef('BELT_CLEAR');
+  const bannerTimerRef = useRef(null);
 
   const isInFlightRef = useRef(false);
   const conveyorAutoModeRef = useRef(conveyorAutoMode);
@@ -299,8 +305,16 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
   const recordOpenCVDepositLog = useCallback(async (deposit, backendCommit) => {
     const spec = PROFILE_BY_DENOM[deposit.denomination];
     if (!spec) return;
+    const displayName = deposit.name || spec.name;
 
-    setLastCreditedNote(spec);
+    setLastCreditedNote({ ...spec, name: displayName });
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    setScanBanner({
+      type: 'counted',
+      title: `✅ ${displayName} Counted!`,
+      subtitle: 'Isse hatayein — next note/coin ke liye belt clear karein',
+      colorHex: spec.colorHex
+    });
     if (soundEnabledRef.current) playChime(true);
     if (hapticEnabledRef.current) triggerHaptic('success');
 
@@ -309,6 +323,7 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
       try {
         finalCommit = await api.sendCameraScan({
           denomination: deposit.denomination,
+          currency_type: deposit.currency_type || ([1, 2, 5].includes(deposit.denomination) ? 'coin' : 'note'),
           confidence: Math.max(0.88, Number(deposit.confidence) || 0.92),
           box_id: selectedBoxIdRef.current,
           cause_id: selectedCauseIdRef.current,
@@ -346,16 +361,19 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
     }
   }, []);
 
-  // Capture JPEG base64 frame from active <video> (640x360 widescreen for fast moving belt OCR)
+  // Capture JPEG base64 frame preserving native aspect ratio (never squash portrait phone video)
   const captureVideoFrameBase64 = () => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.readyState < video.HAVE_ENOUGH_DATA) return null;
-    canvas.width = 640;
-    canvas.height = 360;
+    const vw = video.videoWidth || 960;
+    const vh = video.videoHeight || 540;
+    const scale = Math.min(1, 960 / Math.max(vw, vh));
+    canvas.width = Math.round(vw * scale);
+    canvas.height = Math.round(vh * scale);
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/jpeg', 0.78);
+    return canvas.toDataURL('image/jpeg', 0.85);
   };
 
   // High-speed Browser-to-Flask OpenCV Vision Loop (~18 fps when belt clear)
@@ -379,9 +397,13 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
         });
 
         if (res?.success) {
+          const nextState = res.conveyor_state || 'BELT_CLEAR';
+          const prevState = prevConveyorStateRef.current;
+          prevConveyorStateRef.current = nextState;
+
           setCvConnected(true);
           setBeltCalibrated(!!res.belt_calibrated);
-          setConveyorState(res.conveyor_state || 'BELT_CLEAR');
+          setConveyorState(nextState);
           setDetectedBbox(res.bbox || null);
           setLiveDiagnostics({
             fgPct: res.fg_pct || 0,
@@ -392,13 +414,24 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
           if (res.denomination && PROFILE_BY_DENOM[res.denomination]) {
             setDetectedNote(PROFILE_BY_DENOM[res.denomination]);
             setConfidenceScore(res.confidence || 0);
-          } else if (res.conveyor_state !== 'NOTE_LOCKED') {
+          } else if (nextState !== 'NOTE_LOCKED') {
             setDetectedNote(null);
             setConfidenceScore(0);
           }
 
-          if (res.conveyor_state === 'BELT_CLEAR') {
+          if (nextState === 'BELT_CLEAR') {
             setLastCreditedNote(null);
+            if (prevState === 'NOTE_LOCKED') {
+              if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+              setScanBanner({
+                type: 'ready',
+                title: '🟢 Ready for Next Note/Coin!',
+                subtitle: 'Agla note ya coin camera ke saamne laayein',
+                colorHex: '#10b981'
+              });
+              if (hapticEnabledRef.current) triggerHaptic('light');
+              bannerTimerRef.current = setTimeout(() => setScanBanner(null), 2400);
+            }
           }
 
           if (res.new_deposit) {
@@ -522,11 +555,14 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
           setIsAnalyzingPhoto(false);
           return;
         }
-        canvas.width = 480;
-        canvas.height = 320;
+        const nw = img.naturalWidth || 1024;
+        const nh = img.naturalHeight || 680;
+        const scale = Math.min(1, 1280 / Math.max(nw, nh));
+        canvas.width = Math.round(nw * scale);
+        canvas.height = Math.round(nh * scale);
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const b64 = canvas.toDataURL('image/jpeg', 0.85);
+        const b64 = canvas.toDataURL('image/jpeg', 0.88);
 
         try {
           const res = await api.analyzeOpenCVFrame({
@@ -974,6 +1010,38 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
                   </div>
                 </div>
               </div>
+
+              {/* Note-to-Note Transition Notification Banner */}
+              {scanBanner && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    bottom: '16px',
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 20,
+                    width: '88%',
+                    maxWidth: '380px',
+                    background: scanBanner.type === 'counted'
+                      ? 'rgba(6, 78, 59, 0.94)'
+                      : 'rgba(15, 23, 42, 0.94)',
+                    border: `2px solid ${scanBanner.colorHex || '#10b981'}`,
+                    borderRadius: '14px',
+                    padding: '10px 14px',
+                    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.65)',
+                    textAlign: 'center',
+                    pointerEvents: 'none',
+                    backdropFilter: 'blur(8px)'
+                  }}
+                >
+                  <div style={{ fontSize: '0.92rem', fontWeight: 900, color: '#fff' }}>
+                    {scanBanner.title}
+                  </div>
+                  <div style={{ fontSize: '0.72rem', fontWeight: 600, color: '#d1fae5', marginTop: '2px' }}>
+                    {scanBanner.subtitle}
+                  </div>
+                </div>
+              )}
 
               {/* Status & Total Header Pills */}
               <div
