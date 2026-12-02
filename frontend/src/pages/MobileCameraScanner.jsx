@@ -30,10 +30,7 @@ const BANKNOTE_PROFILES = [
   { denomination: 100, name: '₹100 Note', colorHex: '#a855f7', borderHex: '#c084fc', bgBadge: 'rgba(168, 85, 247, 0.22)' },
   { denomination: 50,  name: '₹50 Note',  colorHex: '#06b6d4', borderHex: '#22d3ee', bgBadge: 'rgba(6, 182, 212, 0.22)' },
   { denomination: 20,  name: '₹20 Note',  colorHex: '#84cc16', borderHex: '#a3e635', bgBadge: 'rgba(132, 204, 22, 0.22)' },
-  { denomination: 10,  name: '₹10 Note',  colorHex: '#b45309', borderHex: '#d97706', bgBadge: 'rgba(180, 83, 9, 0.22)' },
-  { denomination: 5,   name: '₹5 Coin',   colorHex: '#38bdf8', borderHex: '#7dd3fc', bgBadge: 'rgba(56, 189, 248, 0.22)' },
-  { denomination: 2,   name: '₹2 Coin',   colorHex: '#94a3b8', borderHex: '#cbd5e1', bgBadge: 'rgba(148, 163, 184, 0.22)' },
-  { denomination: 1,   name: '₹1 Coin',   colorHex: '#cbd5e1', borderHex: '#e2e8f0', bgBadge: 'rgba(203, 213, 225, 0.22)' }
+  { denomination: 10,  name: '₹10 Note',  colorHex: '#b45309', borderHex: '#d97706', bgBadge: 'rgba(180, 83, 9, 0.22)' }
 ];
 
 const PROFILE_BY_DENOM = Object.fromEntries(BANKNOTE_PROFILES.map((p) => [p.denomination, p]));
@@ -312,7 +309,7 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
     setScanBanner({
       type: 'counted',
       title: `✅ ${displayName} Counted!`,
-      subtitle: 'Isse hatayein — next note/coin ke liye belt clear karein',
+      subtitle: 'Isse hatayein — next note ke liye belt clear karein',
       colorHex: spec.colorHex
     });
     if (soundEnabledRef.current) playChime(true);
@@ -323,7 +320,7 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
       try {
         finalCommit = await api.sendCameraScan({
           denomination: deposit.denomination,
-          currency_type: deposit.currency_type || ([1, 2, 5].includes(deposit.denomination) ? 'coin' : 'note'),
+          currency_type: 'note',
           confidence: Math.max(0.88, Number(deposit.confidence) || 0.92),
           box_id: selectedBoxIdRef.current,
           cause_id: selectedCauseIdRef.current,
@@ -425,8 +422,8 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
               if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
               setScanBanner({
                 type: 'ready',
-                title: '🟢 Ready for Next Note/Coin!',
-                subtitle: 'Agla note ya coin camera ke saamne laayein',
+                title: '🟢 Ready for Next Note!',
+                subtitle: 'Agla note camera ke saamne laayein',
                 colorHex: '#10b981'
               });
               if (hapticEnabledRef.current) triggerHaptic('light');
@@ -498,17 +495,21 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
   const handleCalibrateEmptyBelt = async () => {
     setIsCalibratingBelt(true);
     try {
+      let res = null;
       if (ipStreamActive) {
-        const res = await api.calibrateOpenCVBelt({ device_id: 'opencv_live_stream' });
-        if (res?.success) setBeltCalibrated(true);
+        res = await api.calibrateOpenCVBelt({ device_id: 'opencv_live_stream' });
       } else {
         const b64 = captureVideoFrameBase64();
         if (b64) {
-          const res = await api.calibrateOpenCVBelt({ image: b64, device_id: deviceIdRef.current });
-          if (res?.success) setBeltCalibrated(true);
+          res = await api.calibrateOpenCVBelt({ image: b64, device_id: deviceIdRef.current });
         }
       }
-      if (soundEnabled) playChime(true);
+      if (res?.success) {
+        setBeltCalibrated(true);
+        if (soundEnabled) playChime(true);
+      } else if (res?.message) {
+        alert(res.message);
+      }
     } finally {
       setTimeout(() => setIsCalibratingBelt(false), 400);
     }

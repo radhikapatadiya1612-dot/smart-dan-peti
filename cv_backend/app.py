@@ -162,10 +162,13 @@ def download_ca_cert():
 
 @app.route("/cv/health", methods=["GET"])
 def health():
+    providers = detector._yolo[0].get_providers() if detector._yolo else []
     return jsonify({
         "success": True,
         "status": "ONLINE",
-        "service": "Smart Dan Peti Flask + OpenCV Currency Engine",
+        "service": "Smart Dan Peti Flask + ONNX Runtime + OpenCV Currency Engine",
+        "engine": "ONNX Runtime (YOLOv10n)",
+        "providers": providers,
         "opencv_version": cv2.__version__,
     })
 
@@ -173,8 +176,8 @@ def health():
 @app.route("/cv/analyze-frame", methods=["POST"])
 def analyze_frame():
     """
-    Analyzes a single frame (from mobile browser camera or photo snap) with OpenCV.
-    Tracks conveyor state per device_id so each note is counted strictly once.
+    Analyzes a single frame (from mobile browser camera or photo snap) with ONNX YOLO + OpenCV.
+    Tracks each physical note persistently so it is credited strictly once after exit.
     """
     data = request.get_json(silent=True) or {}
     img_b64 = data.get("image")
@@ -182,7 +185,7 @@ def analyze_frame():
     mode = data.get("mode", "conveyor")  # 'conveyor' | 'manual'
     box_id = data.get("box_id", 1)
     cause_id = data.get("cause_id", 1)
-    device_label = data.get("device_label", "Mobile Camera (Flask + OpenCV)")
+    device_label = data.get("device_label", "Mobile Camera (Flask + ONNX)")
 
     frame = decode_base64_image(img_b64)
     if frame is None:
@@ -197,10 +200,11 @@ def analyze_frame():
         )
         api_res = None
         new_deposit = None
-        if raw["denomination"] and raw["confidence"] >= 0.60:
+        if raw["denomination"] and raw["confidence"] >= 0.50:
             spec = BANKNOTE_SPECS[raw["denomination"]]
             new_deposit = {
                 "denomination": raw["denomination"],
+                "currency_type": "note",
                 "name": spec["name"],
                 "color_hex": spec["color_hex"],
                 "confidence": raw["confidence"],
@@ -273,14 +277,18 @@ def calibrate_belt():
         frame = decode_base64_image(img_b64)
         if frame is None:
             return jsonify({"success": False, "message": "Invalid calibration frame"}), 400
-        detector.calibrate_belt(frame, device_id=device_id)
-        return jsonify({"success": True, "message": "Empty conveyor belt calibrated with OpenCV."})
+        ok = detector.calibrate_belt(frame, device_id=device_id)
+        if not ok:
+            return jsonify({"success": False, "message": "Banknote detected in frame. Clear the conveyor belt before calibrating."}), 409
+        return jsonify({"success": True, "message": "Empty conveyor belt calibrated cleanly."})
 
     # Calibrate active VideoCapture stream if running
     with stream_lock:
         raw_frame = stream_state.get("latest_frame_raw")
     if raw_frame is not None:
-        detector.calibrate_belt(raw_frame, device_id="opencv_live_stream")
+        ok = detector.calibrate_belt(raw_frame, device_id="opencv_live_stream")
+        if not ok:
+            return jsonify({"success": False, "message": "Banknote detected on stream. Clear the conveyor belt before calibrating."}), 409
         return jsonify({"success": True, "message": "Live conveyor stream belt calibrated."})
 
     return jsonify({"success": False, "message": "No camera frame available to calibrate"}), 400

@@ -1,19 +1,23 @@
 import re
-import cv2
-import numpy as np
+import math
 import time
 import threading
-import importlib
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
+
+import cv2
+import numpy as np
+import onnxruntime as ort
 
 try:
     from rapidocr_onnxruntime import RapidOCR
     _OCR_ENGINE = RapidOCR(use_cls=False)
 except Exception as _ocr_err:
-    print(f"[OpenCV Warning] RapidOCR unavailable ({_ocr_err}), using fast color+contour mode.")
+    print(f"[OpenCV Warning] Manual OCR fallback unavailable ({_ocr_err}).")
     _OCR_ENGINE = None
 
+# Paper Indian banknotes only (₹10, ₹20, ₹50, ₹100, ₹200, ₹500). No coins.
 BANKNOTE_SPECS = {
     500: {"name": "₹500 Note", "color_hex": "#3b82f6", "bgr": (246, 130, 59), "motif": "Red Fort"},
     200: {"name": "₹200 Note", "color_hex": "#f59e0b", "bgr": (11, 158, 245), "motif": "Sanchi Stupa"},
@@ -21,28 +25,33 @@ BANKNOTE_SPECS = {
     50:  {"name": "₹50 Note",  "color_hex": "#06b6d4", "bgr": (212, 182, 6),  "motif": "Hampi Chariot"},
     20:  {"name": "₹20 Note",  "color_hex": "#84cc16", "bgr": (22, 204, 132), "motif": "Ellora Caves"},
     10:  {"name": "₹10 Note",  "color_hex": "#b45309", "bgr": (9, 83, 180),   "motif": "Sun Temple"},
-    5:   {"name": "₹5 Coin",   "color_hex": "#38bdf8", "bgr": (248, 189, 56), "motif": "Ashoka Pillar"},
-    2:   {"name": "₹2 Coin",   "color_hex": "#94a3b8", "bgr": (184, 163, 148), "motif": "National Emblem"},
-    1:   {"name": "₹1 Coin",   "color_hex": "#cbd5e1", "bgr": (225, 213, 203), "motif": "Grain & Emblem"},
 }
 
-VALID_DENOMS = {1, 2, 5, 10, 20, 50, 100, 200, 500}
+VALID_DENOMS = {10, 20, 50, 100, 200, 500}
+
+# Exact class mapping from rupeescan_best.pt -> rupeescan_best.onnx
+# Class 6 ('5IndianRupees') is intentionally omitted because only paper banknotes ₹10..₹500 are supported.
+RUPEESCAN_CLASSES = {
+    0: 100,  # 100IndianRupees
+    1: 10,   # 10IndianRupees
+    2: 200,  # 200IndianRupees
+    3: 20,   # 20IndianRupees
+    4: 500,  # 500IndianRupees
+    5: 50,   # 50IndianRupees
+}
+
 DENOM_REGEX = re.compile(r"(?<!\d)(500|200|100|50|20|10)(?!\d)")
-COIN_DENOM_REGEX = re.compile(r"(?<!\d)(20|10|5|2|1)(?!\d)")
 YEAR_REGEX = re.compile(r"\b(?:19\d{2}|20[0-3]\d)\b")
 SERIAL_SKIP_REGEX = re.compile(r"\b\d?[A-Z]{2,3}\s*[/\-]?\s*\d{4,6}\b|\b\d{5,}\b")
 CURRENCY_WORDS = ("RESERVE", "BANK", "INDIA", "RUPEE", "RUPEES", "GUARANTEED", "CENTRAL", "GOVERNOR", "BHARTIYA")
 
 
 def _normalize_ocr_token(token: str) -> str:
-    """
-    Fixes common OCR digit confusions (e.g. '5O0' -> '500', '1OO' -> '100', 'S00' -> '500')
-    only on tokens that already look numeric or start with a currency prefix.
-    """
+    """Normalizes common OCR character confusions inside numeric banknote chunks."""
     cleaned = re.sub(r"(?:₹|RS\.?|INR)\s*", "", token.upper()).strip()
     if not cleaned:
         return ""
-    # Replace lookalike letters with digits inside short numeric-like chunks
+
     def fix_chunk(m):
         chunk = m.group(0)
         if not any(ch.isdigit() for ch in chunk) and chunk not in {"SOO", "IOO", "LOO", "SO", "IO", "ZO"}:
@@ -61,7 +70,7 @@ def _normalize_ocr_token(token: str) -> str:
 
 
 def _enhance_for_ocr(img_bgr):
-    """Applies mild CLAHE luminance contrast enhancement for dim/glare phone camera frames."""
+    """Applies mild CLAHE contrast enhancement for manual snapshot OCR fallback."""
     lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
@@ -69,12 +78,11 @@ def _enhance_for_ocr(img_bgr):
     return cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
 
-def _extract_ocr_votes(result, allow_single_digit: bool = False):
+def _extract_ocr_votes(result):
     denom_votes = {}
     denom_counts = {}
     has_currency_text = False
     serial_found = None
-    regex = COIN_DENOM_REGEX if allow_single_digit else DENOM_REGEX
 
     for item in result or []:
         if len(item) < 3:
@@ -90,13 +98,13 @@ def _extract_ocr_votes(result, allow_single_digit: bool = False):
         if serial_match and not serial_found:
             serial_found = serial_match.group(0)
 
-        cleaned_for_denom = SERIAL_SKIP_REGEX.sub(" ", upper)
-        cleaned_for_denom = YEAR_REGEX.sub(" ", cleaned_for_denom)
-        cleaned_for_denom = re.sub(r"\b(?:19|20)\s+[0-3]\d\b", " ", cleaned_for_denom)
-        cleaned_for_denom = re.sub(r"\bF\s*\d+\b", " ", cleaned_for_denom)
-        cleaned_for_denom = _normalize_ocr_token(cleaned_for_denom)
+        cleaned = SERIAL_SKIP_REGEX.sub(" ", upper)
+        cleaned = YEAR_REGEX.sub(" ", cleaned)
+        cleaned = re.sub(r"\b(?:19|20)\s+[0-3]\d\b", " ", cleaned)
+        cleaned = re.sub(r"\bF\s*\d+\b", " ", cleaned)
+        cleaned = _normalize_ocr_token(cleaned)
 
-        for m in regex.finditer(cleaned_for_denom):
+        for m in DENOM_REGEX.finditer(cleaned):
             val = int(m.group(1))
             if val in VALID_DENOMS:
                 weight = conf * (1.30 if val >= 100 else 1.0)
@@ -106,11 +114,8 @@ def _extract_ocr_votes(result, allow_single_digit: bool = False):
     return denom_votes, denom_counts, has_currency_text, serial_found
 
 
-def run_ocr_on_note(note_bgr, allow_single_digit: bool = False):
-    """
-    Runs RapidOCR on a high-res banknote/coin crop, returning (denom, conf, has_currency_text, serial_found).
-    Falls back to CLAHE contrast-enhanced pass if raw frame has low contrast.
-    """
+def run_ocr_on_note(note_bgr):
+    """Manual-snap helper only (never invoked during continuous conveyor scanning)."""
     if _OCR_ENGINE is None or note_bgr is None or note_bgr.size == 0:
         return None, 0.0, False, None
 
@@ -118,7 +123,6 @@ def run_ocr_on_note(note_bgr, allow_single_digit: bool = False):
         nh, nw = note_bgr.shape[:2]
         max_dim = max(nh, nw)
         ocr_img = note_bgr
-        # Preserve crisp numeral resolution (480..760px) instead of downscaling to blurry 320px
         if max_dim > 760:
             scale = 720.0 / max_dim
             ocr_img = cv2.resize(note_bgr, (int(nw * scale), int(nh * scale)), interpolation=cv2.INTER_AREA)
@@ -127,142 +131,143 @@ def run_ocr_on_note(note_bgr, allow_single_digit: bool = False):
             ocr_img = cv2.resize(note_bgr, (int(nw * scale), int(nh * scale)), interpolation=cv2.INTER_CUBIC)
 
         result, _ = _OCR_ENGINE(ocr_img, use_det=True, use_cls=False, use_rec=True)
-        denom_votes, denom_counts, has_currency_text, serial_found = _extract_ocr_votes(result, allow_single_digit=allow_single_digit)
+        denom_votes, denom_counts, has_currency_text, serial_found = _extract_ocr_votes(result)
 
         if not denom_votes:
             enhanced = _enhance_for_ocr(ocr_img)
             result2, _ = _OCR_ENGINE(enhanced, use_det=True, use_cls=False, use_rec=True)
-            denom_votes, denom_counts, has_currency_text2, serial_found2 = _extract_ocr_votes(result2, allow_single_digit=allow_single_digit)
+            denom_votes, denom_counts, has_currency_text2, serial_found2 = _extract_ocr_votes(result2)
             has_currency_text = has_currency_text or has_currency_text2
             serial_found = serial_found or serial_found2
 
         if denom_votes:
             best_denom = max(denom_votes, key=lambda k: denom_votes[k])
             hits = denom_counts[best_denom]
-            base_conf = 0.88 if (has_currency_text or hits >= 2) else 0.76
-            best_conf = min(0.99, max(base_conf, denom_votes[best_denom] / max(1, hits) + (0.06 if hits >= 2 else 0.0)))
+            base_conf = 0.88 if (has_currency_text or hits >= 2) else 0.74
+            best_conf = min(0.99, max(base_conf, denom_votes[best_denom] / max(1, hits)))
             return best_denom, round(best_conf, 3), has_currency_text, serial_found
 
         return None, 0.0, has_currency_text, serial_found
-    except Exception as e:
-        print(f"[OCR Notice] {e}")
+    except Exception as exc:
+        print(f"[OCR Notice] {exc}")
         return None, 0.0, False, None
 
 
-RUPEESCAN_CLASSES = {
-    0: 100,  # 100IndianRupees
-    1: 10,   # 10IndianRupees
-    2: 200,  # 200IndianRupees
-    3: 20,   # 20IndianRupees
-    4: 500,  # 500IndianRupees
-    5: 50,   # 50IndianRupees
-    6: 5,    # 5IndianRupees
-}
-
-
-def _load_rupeescan_yolo() -> tuple[str, Any] | None:
+def _load_onnx_yolo() -> tuple[ort.InferenceSession, str] | None:
     """
-    Loads RupeeScan YOLOv8n from ONNX (via onnxruntime, works even if torch DLLs are blocked)
-    or falls back to .pt via ultralytics if PyTorch is permitted.
+    Loads YOLOv10n ONNX model (cv_backend/models/rupeescan_best.onnx) via ONNX Runtime.
+    Requires zero PyTorch/Ultralytics dependencies at runtime.
     """
-    models_dir = Path(__file__).resolve().parent / "models"
-    onnx_path = models_dir / "rupeescan_best.onnx"
-    pt_path = models_dir / "rupeescan_best.pt"
+    onnx_path = Path(__file__).resolve().parent / "models" / "rupeescan_best.onnx"
+    if not onnx_path.exists():
+        raise FileNotFoundError(f"Missing ONNX model: {onnx_path}")
 
-    if onnx_path.exists():
-        try:
-            ort = importlib.import_module("onnxruntime")
-            sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-            print(f"[RupeeScan YOLO] Loaded ONNX model: {onnx_path.name}")
-            return ("onnx", sess)
-        except Exception as exc:
-            print(f"[RupeeScan YOLO Notice] Failed to load ONNX model ({exc})")
+    available = set(ort.get_available_providers())
+    providers = []
+    for candidate in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"):
+        if candidate in available:
+            providers.append(candidate)
+    if not providers:
+        providers = ["CPUExecutionProvider"]
 
-    if pt_path.exists():
-        try:
-            torch_mod = importlib.import_module("torch")
-            YOLO = getattr(importlib.import_module("ultralytics"), "YOLO")
-            model = YOLO(str(pt_path))
-            model.model.eval()
-            print(f"[RupeeScan YOLO] Loaded PyTorch model: {pt_path.name}")
-            return ("pt", (model.model, torch_mod))
-        except Exception as exc:
-            print(f"[RupeeScan YOLO Notice] PyTorch model unavailable on this PC ({exc}); place rupeescan_best.onnx in cv_backend/models/ to enable YOLO via ONNX.")
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    sess = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=providers)
+    inp_name = sess.get_inputs()[0].name
 
-    return None
+    # Warm up session once so the first live camera frame does not stall
+    dummy = np.zeros((1, 3, 640, 640), dtype=np.float32)
+    sess.run(None, {inp_name: dummy})
+    print(f"[ONNX Runtime] Loaded {onnx_path.name} on {sess.get_providers()}")
+    return sess, inp_name
+
+
+def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = float(iw * ih)
+    if inter <= 0.0:
+        return 0.0
+    union = float(aw * ah + bw * bh - inter)
+    return inter / max(1.0, union)
+
+
+def _bbox_ios(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    """Intersection over Smaller box area: catches half-note sub-boxes contained inside a full note."""
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax1 + aw, bx1 + bw), min(ay1 + ah, by1 + bh)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = float(iw * ih)
+    if inter <= 0.0:
+        return 0.0
+    smaller = float(min(aw * ah, bw * bh))
+    return inter / max(1.0, smaller)
+
+
+@dataclass
+class _YoloDet:
+    denom: int
+    conf: float
+    bbox: tuple[int, int, int, int]
+    center: tuple[float, float]
+    box_ed: float
+    source: str = "ONNX_YOLO"
+
+
+@dataclass
+class _Track:
+    id: int
+    bbox: tuple[int, int, int, int]
+    center: tuple[float, float]
+    first_center: tuple[float, float]
+    votes: dict[int, list[float]]
+    frames_seen: int = 1
+    confirmed_denom: int | None = None
+    confirmed_conf: float = 0.0
+    entered_core: bool = False
+    exit_streak: int = 0
+    missed: int = 0
+    counted: bool = False
+    last_source: str = "ONNX_YOLO"
+
+
+class _DeviceState(TypedDict):
+    belt_baseline: Any
+    empty_streak: int
+    prev_empty_roi: Any
+    tracks: list[_Track]
+    next_track_id: int
+    conveyor_state: str
+    last_counted_denom: int | None
+    last_counted_at: float
 
 
 class IndianCurrencyDetector:
     """
-    Ultra-Fast (<15ms) White-Patch Normalized OpenCV Indian Banknote Recognizer
-    built for continuously moving conveyor belts, with optional OCR verification.
+    Real-time ONNX Runtime YOLOv10n + OpenCV Banknote Recognizer with persistent
+    multi-object tracking and validated exit-zone single-count locking for fixed
+    overhead conveyor belt cameras. Paper banknotes only (₹10–₹500).
     """
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._device_states = {}
-        self._allow_180_pass = True
+        self._device_states: dict[str, _DeviceState] = {}
         self._sift = getattr(cv2, "SIFT_create")(nfeatures=450)
         self._bf = cv2.BFMatcher(cv2.NORM_L2)
-        self._ref_banknotes = self._load_reference_notes()
-        self._note_refs = [r for r in self._ref_banknotes if not r["is_coin"]]
-        self._coin_refs = [r for r in self._ref_banknotes if r["is_coin"]]
-        self._yolo = _load_rupeescan_yolo()
-
-    def _run_rupeescan_yolo(self, frame_bgr, conf_thresh: float = 0.40):
-        """Runs RupeeScan YOLOv8n (pure PyTorch or ONNX, no torchvision needed) and returns (denom, conf, bbox_480x270)."""
-        if self._yolo is None or frame_bgr is None or frame_bgr.size == 0:
-            return None, 0.0, None
-        kind, engine = self._yolo
-        fh, fw = frame_bgr.shape[:2]
-
-        scale = min(640.0 / max(1, fw), 640.0 / max(1, fh))
-        nw, nh = int(round(fw * scale)), int(round(fh * scale))
-        resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas = np.full((640, 640, 3), 114, dtype=np.uint8)
-        dw, dh = (640 - nw) // 2, (640 - nh) // 2
-        canvas[dh:dh + nh, dw:dw + nw] = resized
-        blob = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-
-        if kind == "pt" and isinstance(engine, tuple):
-            pt_model, torch_mod = engine
-            with torch_mod.no_grad():
-                out = pt_model(torch_mod.from_numpy(blob))
-            raw = out[0] if isinstance(out, (list, tuple)) else out
-            preds = raw[0].cpu().numpy().T  # (8400, 4+nc)
-        else:
-            sess: Any = engine
-            inp_name = sess.get_inputs()[0].name
-            preds = sess.run(None, {inp_name: blob})[0][0].T  # (8400, 4+nc)
-
-        scores = preds[:, 4:]
-        cls_ids = np.argmax(scores, axis=1)
-        confs = scores[np.arange(len(scores)), cls_ids]
-        keep = confs >= conf_thresh
-        if not np.any(keep):
-            return None, 0.0, None
-
-        idx = int(np.argmax(confs[keep]))
-        row = preds[keep][idx]
-        cls_id = int(cls_ids[keep][idx])
-        best_c = float(confs[keep][idx])
-        best_d = RUPEESCAN_CLASSES.get(cls_id)
-        if best_d is None:
-            return None, 0.0, None
-
-        cx, cy, bw, bh = row[:4]
-        x1 = max(0.0, (cx - bw / 2.0 - dw) / scale)
-        y1 = max(0.0, (cy - bh / 2.0 - dh) / scale)
-        x2 = min(float(fw), (cx + bw / 2.0 - dw) / scale)
-        y2 = min(float(fh), (cy + bh / 2.0 - dh) / scale)
-        sx, sy = 480.0 / max(1, fw), 270.0 / max(1, fh)
-        best_box = (int(x1 * sx), int(y1 * sy), max(1, int((x2 - x1) * sx)), max(1, int((y2 - y1) * sy)))
-        return best_d, round(best_c, 3), best_box
+        self._note_refs = self._load_reference_notes()
+        self._yolo = _load_onnx_yolo()
 
     @staticmethod
     def _compute_ab_hist(bgr_img):
         hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
-        # Filter out low-saturation paper/border pixels so dominant ink hue separates Rs.200 vs Rs.20
         sat_mask = (hsv[:, :, 1] >= 35).astype(np.uint8) * 255
         if int(np.sum(sat_mask > 0)) < 100:
             sat_mask = None
@@ -274,11 +279,12 @@ class IndianCurrencyDetector:
         ref_dir = Path(__file__).resolve().parent / "reference_notes"
         refs = []
         if not ref_dir.exists():
-            print(f"[Reference Notes] Directory not found: {ref_dir}")
             return refs
 
         for p in sorted(ref_dir.glob("*.*")):
             if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                continue
+            if "_coin_" in p.name.lower():
                 continue
             parts = p.stem.split("_")
             if not parts or not parts[0].isdigit():
@@ -289,36 +295,28 @@ class IndianCurrencyDetector:
             img = cv2.imread(str(p), cv2.IMREAD_COLOR)
             if img is None:
                 continue
-            is_coin = "_coin_" in p.name.lower()
-            ih, iw = img.shape[:2]
-            if is_coin and max(ih, iw) < 260:
-                s = 300.0 / max(1, max(ih, iw))
-                img = cv2.resize(img, (int(iw * s), int(ih * s)), interpolation=cv2.INTER_CUBIC)
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             kp, des = self._sift.detectAndCompute(gray, None)
             if des is not None and len(kp) >= 15:
                 refs.append({
                     "name": p.name,
                     "denom": denom,
-                    "is_coin": is_coin,
                     "shape": img.shape[:2],
                     "kp": kp,
                     "des": des,
                     "hist": self._compute_ab_hist(img),
                 })
-        print(f"[Reference Notes] Loaded {len(refs)} Old/New Indian note & coin references for SIFT matching.")
+        print(f"[Reference Notes] Loaded {len(refs)} Indian banknote references for SIFT verification.")
         return refs
 
     @staticmethod
     def _is_valid_homography(M, ref_shape, q_shape) -> bool:
-        """Checks that the homography maps the reference box to a valid convex quad (prevents false positives)."""
         if M is None:
             return False
         rh, rw = ref_shape
         qh, qw = q_shape
         corners = np.array([[[0, 0]], [[rw, 0]], [[rw, rh]], [[0, rh]]], dtype=np.float32)
         try:
-            # Map reference corners into query space using inverse homography
             inv_ok, M_inv = cv2.invert(M)
             if not inv_ok:
                 return False
@@ -331,14 +329,10 @@ class IndianCurrencyDetector:
         q_area = float(max(1, qh * qw))
         return (0.06 * q_area) <= area <= (5.0 * q_area)
 
-    def _match_reference_notes(self, note_bgr, is_circular: bool = False):
-        """
-        Matches a camera banknote/coin crop against stored Old & New references (1..500)
-        using SIFT keypoints + RANSAC convex homography + HSV color correlation.
-        """
-        pool = self._coin_refs if is_circular else self._note_refs
-        if not pool or note_bgr is None or note_bgr.size == 0:
-            return None, 0.0, None, False
+    def _match_reference_notes(self, note_bgr):
+        """SIFT + RANSAC convex homography + HSV verification for borderline banknotes."""
+        if not self._note_refs or note_bgr is None or note_bgr.size == 0:
+            return None, 0.0
 
         nh, nw = note_bgr.shape[:2]
         if max(nh, nw) > 460:
@@ -353,28 +347,24 @@ class IndianCurrencyDetector:
         q_gray = cv2.cvtColor(q_bgr, cv2.COLOR_BGR2GRAY)
         qkp, qdes = self._sift.detectAndCompute(q_gray, None)
         if qdes is None or len(qkp) < 12:
-            return None, 0.0, None, False
+            return None, 0.0
 
         q_hist = self._compute_ab_hist(q_bgr)
-
         candidates = []
-        for ref in pool:
+        for ref in self._note_refs:
             matches = self._bf.knnMatch(qdes, ref["des"], k=2)
             good = [pair[0] for pair in matches if len(pair) == 2 and pair[0].distance < 0.74 * pair[1].distance]
-            if len(good) >= (7 if is_circular else 10):
+            if len(good) >= 10:
                 candidates.append((len(good), ref, good))
 
         if not candidates:
-            return None, 0.0, None, False
+            return None, 0.0
 
         candidates.sort(key=lambda x: x[0], reverse=True)
-
-        denom_best_score = {}
-        best_ref_name = None
+        denom_best_score: dict[int, float] = {}
         best_inliers = 0
         best_denom = None
         best_score = 0.0
-        best_is_coin = False
         best_valid_geom = False
 
         for good_cnt, ref, good in candidates[:4]:
@@ -389,7 +379,7 @@ class IndianCurrencyDetector:
                     valid_geom = self._is_valid_homography(M, ref["shape"], q_gray.shape)
 
             color_corr = max(0.0, float(cv2.compareHist(q_hist, ref["hist"], cv2.HISTCMP_CORREL)))
-            if not is_circular and color_corr < 0.12 and inliers < 18:
+            if color_corr < 0.12 and inliers < 18:
                 continue
             geom_bonus = 1.25 if valid_geom else 0.75
             score = (inliers * 2.5 + good_cnt * 0.40) * (0.45 + 0.90 * color_corr) * geom_bonus
@@ -400,38 +390,30 @@ class IndianCurrencyDetector:
                 best_score = score
                 best_denom = d
                 best_inliers = inliers
-                best_ref_name = ref["name"]
-                best_is_coin = ref["is_coin"]
                 best_valid_geom = valid_geom
 
-        min_inl = 5 if is_circular else 12
-        if best_denom is None or best_inliers < min_inl or (not is_circular and not best_valid_geom):
-            return None, 0.0, None, False
+        if best_denom is None or best_inliers < 12 or not best_valid_geom:
+            return None, 0.0
 
         sorted_scores = sorted(denom_best_score.values(), reverse=True)
         runner_up = sorted_scores[1] if len(sorted_scores) > 1 else 0.0
         margin = (best_score - runner_up) / max(1.0, best_score)
-
-        if margin >= 0.14 or best_inliers >= (9 if is_circular else 20):
+        if margin >= 0.14 or best_inliers >= 20:
             conf = min(0.98, 0.78 + min(0.14, best_inliers * 0.008) + min(0.06, margin * 0.2))
-            return best_denom, round(conf, 3), best_ref_name, best_is_coin
+            return best_denom, round(conf, 3)
+        return None, 0.0
 
-        return None, 0.0, None, False
-
-    def _get_state(self, device_id: str):
+    def _get_state(self, device_id: str) -> _DeviceState:
         if device_id not in self._device_states:
             self._device_states[device_id] = {
                 "belt_baseline": None,
-                "conveyor_state": "BELT_CLEAR",  # BELT_CLEAR | SCANNING_NOTE | NOTE_LOCKED
-                "vote_buffer": [],
-                "scan_frames": 0,
-                "exit_clear_streak": 0,
+                "empty_streak": 0,
+                "prev_empty_roi": None,
+                "tracks": [],
+                "next_track_id": 1,
+                "conveyor_state": "BELT_CLEAR",
                 "last_counted_denom": None,
-                "last_serial": None,
                 "last_counted_at": 0.0,
-                "last_ocr_at": 0.0,
-                "last_ocr_result": None,
-                "locked_thumb": None,
             }
         return self._device_states[device_id]
 
@@ -439,7 +421,6 @@ class IndianCurrencyDetector:
     def _extract_roi(frame_bgr):
         resized = cv2.resize(frame_bgr, (480, 270), interpolation=cv2.INTER_AREA)
         h, w = resized.shape[:2]
-        # Wide conveyor capture zone (92% width x 84% height)
         x1, y1 = int(w * 0.04), int(h * 0.08)
         x2, y2 = int(w * 0.96), int(h * 0.92)
         roi = resized[y1:y2, x1:x2]
@@ -447,49 +428,208 @@ class IndianCurrencyDetector:
 
     def calibrate_belt(self, frame_bgr, device_id: str = "default"):
         with self._lock:
-            _, roi, _ = self._extract_roi(frame_bgr)
-            blurred = cv2.GaussianBlur(roi, (7, 7), 0)
             state = self._get_state(device_id)
-            state["belt_baseline"] = blurred
+            resized, roi, (rx1, ry1, rx2, ry2) = self._extract_roi(frame_bgr)
+            roi_gray = cv2.cvtColor(cv2.GaussianBlur(roi, (5, 5), 0), cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(roi_gray, 55, 150)
+
+            # Reject accidental calibration if a banknote is currently in the scan zone
+            dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.45, roi_rect=(rx1, ry1, rx2, ry2))
+            if dets or any(not t.counted for t in state["tracks"]):
+                return False
+
+            state["belt_baseline"] = cv2.GaussianBlur(roi, (7, 7), 0)
+            state["empty_streak"] = 0
+            state["prev_empty_roi"] = None
+            state["tracks"] = []
             state["conveyor_state"] = "BELT_CLEAR"
-            state["vote_buffer"] = []
-            state["scan_frames"] = 0
-            state["exit_clear_streak"] = 0
             return True
 
     def reset_belt(self, device_id: str = "default"):
         with self._lock:
             state = self._get_state(device_id)
             state["belt_baseline"] = None
+            state["empty_streak"] = 0
+            state["prev_empty_roi"] = None
+            state["tracks"] = []
             state["conveyor_state"] = "BELT_CLEAR"
-            state["vote_buffer"] = []
-            state["scan_frames"] = 0
-            state["exit_clear_streak"] = 0
             return True
 
-    @staticmethod
-    def _white_patch_normalize(bgr_pixels, gray_pixels):
+    def _run_yolo_onnx(
+        self,
+        frame_bgr,
+        resized_480,
+        roi_edges,
+        conf_thresh: float = 0.36,
+        nms_iou: float = 0.45,
+        roi_rect: tuple[int, int, int, int] = (19, 22, 461, 248),
+    ) -> list[_YoloDet]:
         """
-        Normalizes room bulb color cast gently using strictly neutral bright watermark pixels
-        (tight chroma <= 28 and narrow per-channel bounds so grey Rs.500 notes are never tinted).
+        Runs YOLOv10n ONNX inference, applies NMS, ignores coins, and validates
+        real banknote box geometry + print-edge density against synthetic noise.
         """
-        if len(gray_pixels) < 80:
-            return bgr_pixels
-        thresh = np.percentile(gray_pixels, 82)
-        chroma = np.max(bgr_pixels, axis=1).astype(np.int16) - np.min(bgr_pixels, axis=1).astype(np.int16)
-        bright = bgr_pixels[(gray_pixels >= thresh) & (chroma <= 28)]
-        if len(bright) < 30:
-            return bgr_pixels
-        wp = np.median(bright, axis=0)
-        if np.mean(wp) < 120.0:
-            return bgr_pixels
-        scale = 232.0 / np.maximum(wp, 80.0)
-        # Narrow relative channel shift so warm/cool bulbs don't turn grey notes lavender/cyan
-        mean_scale = float(np.mean(scale))
-        scale = np.clip(scale, mean_scale * 0.88, mean_scale * 1.12)
-        scale = np.clip(scale, 0.85, 1.65)
-        norm = np.clip(bgr_pixels.astype(np.float32) * scale, 0, 255).astype(np.uint8)
-        return norm
+        if self._yolo is None or frame_bgr is None or frame_bgr.size == 0:
+            return []
+
+        sess, inp_name = self._yolo
+        fh, fw = frame_bgr.shape[:2]
+
+        scale = min(640.0 / max(1, fw), 640.0 / max(1, fh))
+        nw, nh = round(fw * scale), round(fh * scale)
+        resized_inp = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        canvas = np.full((640, 640, 3), 114, dtype=np.uint8)
+        dw, dh = (640 - nw) // 2, (640 - nh) // 2
+        canvas[dh:dh + nh, dw:dw + nw] = resized_inp
+        blob = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+
+        raw_out: Any = sess.run(None, {inp_name: blob})[0]
+        preds = raw_out[0].T  # (8400, 11)
+        scores = preds[:, 4:]
+        cls_ids = np.argmax(scores, axis=1)
+        confs = scores[np.arange(len(scores)), cls_ids]
+        keep_mask = confs >= conf_thresh
+        if not np.any(keep_mask):
+            return []
+
+        idxs = np.where(keep_mask)[0]
+        raw_boxes: list[list[int]] = []
+        raw_confs: list[float] = []
+        raw_denoms: list[int] = []
+
+        sx480, sy270 = 480.0 / max(1, fw), 270.0 / max(1, fh)
+        for k in idxs:
+            cid = int(cls_ids[k])
+            denom = RUPEESCAN_CLASSES.get(cid)
+            if denom is None:
+                continue  # Ignore class 6 (coins) or unknown classes
+            cx, cy, bw, bh = preds[k, :4]
+            x1 = max(0.0, (float(cx) - float(bw) / 2.0 - dw) / scale)
+            y1 = max(0.0, (float(cy) - float(bh) / 2.0 - dh) / scale)
+            x2 = min(float(fw), (float(cx) + float(bw) / 2.0 - dw) / scale)
+            y2 = min(float(fh), (float(cy) + float(bh) / 2.0 - dh) / scale)
+            bx = round(x1 * sx480)
+            by = round(y1 * sy270)
+            rbw = max(1, round((x2 - x1) * sx480))
+            rbh = max(1, round((y2 - y1) * sy270))
+            raw_boxes.append([bx, by, rbw, rbh])
+            raw_confs.append(float(confs[k]))
+            raw_denoms.append(denom)
+
+        if not raw_boxes:
+            return []
+
+        nms_indices = cv2.dnn.NMSBoxes(raw_boxes, raw_confs, conf_thresh, nms_iou)
+        if len(nms_indices) == 0:
+            return []
+
+        rx1, ry1, rx2, ry2 = roi_rect
+        gray480 = cv2.cvtColor(resized_480, cv2.COLOR_BGR2GRAY)
+        full_area = 480.0 * 270.0
+        detections: list[_YoloDet] = []
+
+        for idx_val in np.asarray(nms_indices).flatten().tolist():
+            bx, by, bw, bh = raw_boxes[idx_val]
+            conf = raw_confs[idx_val]
+            denom = raw_denoms[idx_val]
+
+            area_ratio = float(bw * bh) / full_area
+            if area_ratio < 0.030 or bw < 26 or bh < 18:
+                continue
+
+            ix1 = max(rx1, bx)
+            iy1 = max(ry1, by)
+            ix2 = min(rx2, bx + bw)
+            iy2 = min(ry2, by + bh)
+            if ix2 <= ix1 + 8 or iy2 <= iy1 + 8:
+                continue
+
+            sub_edges = roi_edges[iy1 - ry1:iy2 - ry1, ix1 - rx1:ix2 - rx1]
+            sub_gray = gray480[iy1:iy2, ix1:ix2]
+            box_ed = float(np.mean(sub_edges > 0)) if sub_edges.size else 0.0
+            med_lum = float(np.median(sub_gray)) if sub_gray.size else 0.0
+            p10, p90 = np.percentile(sub_gray, [10, 90]) if sub_gray.size else (0.0, 0.0)
+
+            if box_ed > 0.30 or box_ed < 0.005 or (float(p90) - float(p10)) < 20.0 or med_lum < 35.0:
+                continue
+
+            detections.append(
+                _YoloDet(
+                    denom=denom,
+                    conf=round(conf, 3),
+                    bbox=(bx, by, bw, bh),
+                    center=(bx + bw * 0.5, by + bh * 0.5),
+                    box_ed=round(box_ed, 4),
+                )
+            )
+
+        detections.sort(key=lambda d: d.conf, reverse=True)
+        # Suppress sub-boxes and merge split same-note detections (e.g. left half + right half of one ₹100 note)
+        merged: list[_YoloDet] = []
+        for det in detections:
+            dx, dy, dw_box, dh_box = det.bbox
+            dx2, dy2 = dx + dw_box, dy + dh_box
+            absorbed = False
+            for idx_k, kept in enumerate(merged):
+                kx, ky, kw, kh = kept.bbox
+                kx2, ky2 = kx + kw, ky + kh
+                if _bbox_ios(det.bbox, kept.bbox) >= 0.55 or _bbox_iou(det.bbox, kept.bbox) >= 0.35:
+                    absorbed = True
+                    break
+                if det.denom == kept.denom:
+                    ov_x = min(dx2, kx2) - max(dx, kx)
+                    ov_y = min(dy2, ky2) - max(dy, ky)
+                    x_ratio = ov_x / max(1.0, float(min(dw_box, kw)))
+                    y_ratio = ov_y / max(1.0, float(min(dh_box, kh)))
+                    if (y_ratio >= 0.55 and x_ratio >= 0.15) or (x_ratio >= 0.55 and y_ratio >= 0.15):
+                        ux1, uy1 = min(dx, kx), min(dy, ky)
+                        ux2, uy2 = max(dx2, kx2), max(dy2, ky2)
+                        ubw, ubh = ux2 - ux1, uy2 - uy1
+                        merged[idx_k] = _YoloDet(
+                            denom=kept.denom,
+                            conf=max(kept.conf, det.conf),
+                            bbox=(ux1, uy1, ubw, ubh),
+                            center=(ux1 + ubw * 0.5, uy1 + ubh * 0.5),
+                            box_ed=kept.box_ed,
+                            source=kept.source,
+                        )
+                        absorbed = True
+                        break
+            if not absorbed:
+                merged.append(det)
+        return merged
+
+    def _compute_fg_mask(self, resized_480, roi_blur, belt_baseline, roi_rect):
+        rx1, ry1, rx2, ry2 = roi_rect
+        if belt_baseline is not None and belt_baseline.shape == roi_blur.shape:
+            diff = cv2.absdiff(roi_blur, belt_baseline)
+            diff_max = np.max(diff, axis=2)
+            _, fg_mask = cv2.threshold(diff_max, 22, 255, cv2.THRESH_BINARY)
+        else:
+            top_strip = resized_480[2:16, rx1:rx2]
+            bot_strip = resized_480[-16:-2, rx1:rx2]
+            margin_pixels = np.vstack([top_strip.reshape(-1, 3), bot_strip.reshape(-1, 3)])
+            bg_median = np.median(margin_pixels, axis=0).astype(np.uint8)
+            bg_img = np.full_like(roi_blur, bg_median)
+            diff = cv2.absdiff(roi_blur, bg_img)
+            diff_max = np.max(diff, axis=2)
+            _, fg_mask = cv2.threshold(diff_max, 26, 255, cv2.THRESH_BINARY)
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        return fg_mask
+
+    def _box_fg_ratio(self, fg_mask, bbox, roi_rect) -> float:
+        rx1, ry1, rx2, ry2 = roi_rect
+        bx, by, bw, bh = bbox
+        ix1 = max(rx1, bx) - rx1
+        iy1 = max(ry1, by) - ry1
+        ix2 = min(rx2, bx + bw) - rx1
+        iy2 = min(ry2, by + bh) - ry1
+        if ix2 <= ix1 or iy2 <= iy1:
+            return 0.0
+        sub = fg_mask[iy1:iy2, ix1:ix2]
+        return float(np.mean(sub > 0)) if sub.size else 0.0
 
     def analyze_image_raw(
         self,
@@ -500,554 +640,411 @@ class IndianCurrencyDetector:
         run_ref_match: bool = True,
     ):
         """
-        Fast (~5-12ms) OpenCV contour + White-Patch Normalized HSV/LAB banknote classifier.
+        Manual 1-Tap & single-image analyzer using ONNX Runtime YOLO + optional SIFT/OCR
+        verification. Never credits color-only guesses or coins.
         """
         resized, roi, (rx1, ry1, rx2, ry2) = self._extract_roi(frame_bgr)
-        roi_h, roi_w = roi.shape[:2]
-        roi_area = float(roi_h * roi_w)
-
         roi_blur = cv2.GaussianBlur(roi, (5, 5), 0)
         roi_gray = cv2.cvtColor(roi_blur, cv2.COLOR_BGR2GRAY)
-
-        # 1. Foreground segmentation
-        if belt_baseline is not None and belt_baseline.shape == roi_blur.shape:
-            diff = cv2.absdiff(roi_blur, belt_baseline)
-            diff_max = np.max(diff, axis=2)
-            _, fg_mask = cv2.threshold(diff_max, 24, 255, cv2.THRESH_BINARY)
-        else:
-            top_strip = resized[2:16, rx1:rx2]
-            bot_strip = resized[-16:-2, rx1:rx2]
-            margin_pixels = np.vstack([top_strip.reshape(-1, 3), bot_strip.reshape(-1, 3)])
-            bg_median = np.median(margin_pixels, axis=0).astype(np.uint8)
-            bg_img = np.full_like(roi_blur, bg_median)
-            diff = cv2.absdiff(roi_blur, bg_img)
-            diff_max = np.max(diff, axis=2)
-            _, fg_mask = cv2.threshold(diff_max, 28, 255, cv2.THRESH_BINARY)
-
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel, iterations=1)
-
-        # 2. Largest foreground contour across wide capture zone
-        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        best_cnt = None
-        area_ratio = 0.0
-        bbox = None
-        roi_crop_bbox = (0, 0, roi_w, roi_h)
-
-        is_coin_candidate = False
-        if contours:
-            best_cnt = max(contours, key=cv2.contourArea)
-            cnt_area = cv2.contourArea(best_cnt)
-            area_ratio = cnt_area / roi_area
-            bx, by, bw, bh = cv2.boundingRect(best_cnt)
-            bbox = (rx1 + bx, ry1 + by, bw, bh)
-            roi_crop_bbox = (bx, by, bw, bh)
-            perim = cv2.arcLength(best_cnt, True)
-            circularity = (4.0 * np.pi * cnt_area / (perim * perim)) if perim > 0 else 0.0
-            aspect = min(bw, bh) / max(1.0, float(max(bw, bh)))
-            is_coin_candidate = (0.015 <= area_ratio <= 0.45) and (circularity >= 0.58) and (aspect >= 0.68)
-
-        # 3. Canny print density + Currency paper/coin luminance & engraving structure gate
         edges = cv2.Canny(roi_gray, 55, 150)
-        if best_cnt is not None and (area_ratio >= 0.08 or is_coin_candidate):
-            bx, by, bw, bh = roi_crop_bbox
-            sub_edges = edges[by:by + bh, bx:bx + bw]
-            sub_gray = roi_gray[by:by + bh, bx:bx + bw]
-            edge_density = float(np.mean(sub_edges > 0)) if sub_edges.size else 0.0
-            median_lum = float(np.median(sub_gray)) if sub_gray.size else 0.0
-            bright_ratio = float(np.mean(sub_gray >= 100)) if sub_gray.size else 0.0
-            dark_ink_ratio = float(np.mean(sub_gray <= 125)) if sub_gray.size else 0.0
-        else:
-            edge_density = float(np.mean(edges > 0))
-            median_lum = float(np.median(roi_gray))
-            bright_ratio = float(np.mean(roi_gray >= 100))
-            dark_ink_ratio = float(np.mean(roi_gray <= 125))
 
-        # Banknotes have bright cotton paper (median>=85) AND printed dark engraving (dark_ink>=2.5%)
-        has_paper_structure = (median_lum >= 85.0 and bright_ratio >= 0.35 and dark_ink_ratio >= 0.025)
-        bounded_fg = (0.08 <= area_ratio <= 0.98) if belt_baseline is None else (area_ratio >= 0.08)
-        coin_present = is_coin_candidate and (edge_density >= 0.020) and (median_lum >= 65.0)
-        note_present = (bounded_fg and (edge_density >= 0.022) and has_paper_structure) or coin_present
+        fg_mask = self._compute_fg_mask(resized, roi_blur, belt_baseline, (rx1, ry1, rx2, ry2))
+        fg_pct = round(float(np.mean(fg_mask > 0)) * 100.0, 1)
+        edge_pct = round(float(np.mean(edges > 0)) * 100.0, 1)
 
-        # HoughCircles coin fallback when small metallic coin wasn't segmented by contour threshold
-        if not note_present:
-            circles = cv2.HoughCircles(
-                cv2.GaussianBlur(roi_gray, (7, 7), 1.5),
-                cv2.HOUGH_GRADIENT,
-                dp=1.2,
-                minDist=50,
-                param1=80,
-                param2=28,
-                minRadius=14,
-                maxRadius=115,
-            )
-            if circles is not None and len(circles[0]) > 0:
-                cx, cy, cr = [int(round(v)) for v in circles[0][0]]
-                pad = int(cr * 1.2)
-                bx = max(0, cx - pad)
-                by = max(0, cy - pad)
-                bw = min(roi_w - bx, pad * 2)
-                bh = min(roi_h - by, pad * 2)
-                if bw >= 28 and bh >= 28:
-                    c_edges = edges[by:by + bh, bx:bx + bw]
-                    c_gray = roi_gray[by:by + bh, bx:bx + bw]
-                    c_ed = float(np.mean(c_edges > 0)) if c_edges.size else 0.0
-                    c_lum = float(np.median(c_gray)) if c_gray.size else 0.0
-                    if c_ed >= 0.020 and c_lum >= 55.0:
-                        is_coin_candidate = True
-                        note_present = True
-                        edge_density = c_ed
-                        area_ratio = (np.pi * cr * cr) / roi_area
-                        bbox = (rx1 + bx, ry1 + by, bw, bh)
-                        roi_crop_bbox = (bx, by, bw, bh)
-                        best_cnt = None
+        # 1. Primary ONNX YOLO check (plus 180/90 rotated passes in manual snap mode for upside-down notes)
+        dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.45, roi_rect=(rx1, ry1, rx2, ry2))
+        best_det: _YoloDet | None = dets[0] if dets else None
+        det_source: str | None = "ONNX_YOLO" if best_det else None
 
-        if not note_present and (allow_closeup_fallback or belt_baseline is None) and edge_density >= 0.028 and has_paper_structure:
-            p10, p90 = np.percentile(roi_gray, [10, 90])
-            if (p90 - p10) >= 32:
-                note_present = True
-                fg_mask[:] = 255
-                area_ratio = 0.85
-                bbox = (rx1, ry1, roi_w, roi_h)
-                roi_crop_bbox = (0, 0, roi_w, roi_h)
-                best_cnt = None
-
-        if not note_present:
-            return {
-                "note_present": False,
-                "is_exit_clear": True,
-                "denomination": None,
-                "name": None,
-                "confidence": 0.0,
-                "detection_source": None,
-                "serial_snippet": None,
-                "fg_pct": round(area_ratio * 100, 1),
-                "edge_pct": round(edge_density * 100, 1),
-                "bbox": None,
-                "resized": resized,
-                "roi_rect": (rx1, ry1, rx2, ry2),
-                "status_text": "Belt Clear - Ready" if belt_baseline is not None else "Ready - Pass Notes Across Belt",
-            }
-
-        # 4. Fast White-Patch Normalized HSV + LAB Classification (<4ms!)
-        vote_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
-        if best_cnt is not None:
-            cv2.drawContours(vote_mask, [best_cnt], -1, 255, thickness=cv2.FILLED)
-        else:
-            vote_mask[:, :] = 255
-
-        valid_pts = vote_mask > 0
-        bgr_pts = roi_blur[valid_pts]
-        gray_pts = roi_gray[valid_pts]
-
-        if len(bgr_pts) < 80:
-            return {
-                "note_present": False,
-                "is_exit_clear": True,
-                "denomination": None,
-                "name": None,
-                "confidence": 0.0,
-                "detection_source": None,
-                "serial_snippet": None,
-                "fg_pct": round(area_ratio * 100, 1),
-                "edge_pct": round(edge_density * 100, 1),
-                "bbox": bbox,
-                "resized": resized,
-                "roi_rect": (rx1, ry1, rx2, ry2),
-                "status_text": "Scanning Note...",
-            }
-
-        # White-Patch illumination normalization eliminates room bulb orange/yellow shift!
-        wb_bgr = self._white_patch_normalize(bgr_pts, gray_pts)
-        wb_strip = wb_bgr.reshape(1, -1, 3)
-        hsv_pts = cv2.cvtColor(wb_strip, cv2.COLOR_BGR2HSV)[0]
-        lab_pts = cv2.cvtColor(wb_strip, cv2.COLOR_BGR2LAB)[0]
-
-        H = hsv_pts[:, 0].astype(np.int32)
-        S = hsv_pts[:, 1].astype(np.int32)
-        V = hsv_pts[:, 2].astype(np.int32)
-        L = lab_pts[:, 0].astype(np.int32)
-        A = lab_pts[:, 1].astype(np.int32)
-        B = lab_pts[:, 2].astype(np.int32)
-
-        # Keep meaningful ink/paper pixels (exclude deep shadows & clipped pure white watermark)
-        ink_valid = (V >= 45) & ~((V >= 228) & (S <= 16))
-        H, S, V = H[ink_valid], S[ink_valid], V[ink_valid]
-        L, A, B = L[ink_valid], A[ink_valid], B[ink_valid]
-
-        total_ink = max(1, len(H))
-        p75_s = float(np.percentile(S, 75)) if len(S) else 0.0
-
-        # Calibrated White-Balanced Indian Banknote Signatures (tighter LAB+HSV separation):
-        # ₹100 (Lavender / Violet — require true violet chroma, never low-sat grey!)
-        m100 = (H >= 118) & (H <= 162) & (S >= 28) & (V >= 65) & (A >= 130) & (B <= 123)
-        # ₹200 (Bright Saffron / Golden Yellow — strongly saturated warm yellow)
-        m200 = (H >= 14) & (H <= 27) & (S >= 58) & (V >= 95) & (B >= 146)
-        # ₹20 (Greenish Yellow / Lime Olive)
-        m20 = (H >= 30) & (H <= 65) & (S >= 45) & (V >= 68) & (A <= 124) & (B >= 136)
-        # ₹50 (Fluorescent Cyan / Blue — vivid cyan ink, never grey)
-        m50 = (H >= 88) & (H <= 106) & (S >= 48) & (V >= 70) & (A <= 126) & (B <= 123)
-        # ₹10 (Chocolate Brown / Copper Ochre — darker warm terracotta)
-        m10 = (((H >= 2) & (H <= 13)) | (H >= 166)) & (S >= 46) & (V >= 42) & (V <= 170) & (A >= 133) & (B >= 132)
-        # ₹500 (Stone Grey — low chroma neutral/olive grey + printed engraving)
-        m500 = (S <= 34) & (V >= 65) & (V <= 215) & (np.abs(A - 128) <= 7) & (np.abs(B - 128) <= 9)
-
-        votes = {
-            100: float(np.sum(m100)) * (1.05 if p75_s >= 32 else 0.35),
-            200: float(np.sum(m200)) * (1.15 if p75_s >= 48 else 0.35),
-            20:  float(np.sum(m20)) * (1.10 if p75_s >= 40 else 0.35),
-            50:  float(np.sum(m50)) * (1.05 if p75_s >= 42 else 0.35),
-            10:  float(np.sum(m10)) * (1.10 if p75_s >= 44 else 0.35),
-        }
-        grey_count = float(np.sum(m500))
-        chrom_total = sum(votes.values())
-        best_chrom_denom = max(votes, key=lambda k: votes[k])
-        best_chrom_votes = votes[best_chrom_denom]
-
-        chrom_share = best_chrom_votes / total_ink
-        grey_share = grey_count / total_ink
-
-        winner_denom = None
-        confidence = 0.0
-        det_source = "OPENCV_WB_COLOR"
-        serial_found = None
-
-        # Compare Stone Grey (₹500) directly against chromatic candidates instead of letting small tints win
-        if grey_share >= 0.42 and chrom_share < 0.24 and p75_s <= 48 and edge_density >= 0.03:
-            winner_denom = 500
-            confidence = 0.66 if _OCR_ENGINE is not None else min(0.88, 0.68 + grey_share * 0.20)
-        elif chrom_share >= 0.18 and (best_chrom_votes / max(1.0, chrom_total)) >= 0.42:
-            winner_denom = best_chrom_denom
-            purity = best_chrom_votes / max(1.0, chrom_total)
-            if _OCR_ENGINE is not None:
-                # Cap color-only confidence < 0.72 so RapidOCR always verifies when available
-                confidence = min(0.69, 0.48 + purity * 0.22)
-            elif purity >= 0.72:
-                confidence = min(0.92, 0.68 + purity * 0.20 + min(0.08, edge_density * 0.8))
-            else:
-                confidence = min(0.68, 0.48 + purity * 0.25)
-        elif grey_share >= 0.34 and edge_density >= 0.035:
-            winner_denom = 500
-            confidence = 0.65 if _OCR_ENGINE is not None else min(0.86, 0.66 + grey_share * 0.20)
-
-        # 5. Match against Old & New Indian banknote/coin reference images (SIFT + Convex Homography + HSV)
-        orig_h, orig_w = frame_bgr.shape[:2]
-        sx, sy = orig_w / 480.0, orig_h / 270.0
-        bx, by, bw, bh = bbox if bbox else (rx1, ry1, roi_w, roi_h)
-        ox1 = max(0, int((bx - 14) * sx))
-        oy1 = max(0, int((by - 14) * sy))
-        ox2 = min(orig_w, int((bx + bw + 14) * sx))
-        oy2 = min(orig_h, int((by + bh + 14) * sy))
-        highres_crop = frame_bgr[oy1:oy2, ox1:ox2]
-
-        matched_is_coin = False
-        if run_ref_match and self._yolo is not None and not is_coin_candidate:
-            yolo_d, yolo_c, yolo_box = self._run_rupeescan_yolo(frame_bgr, conf_thresh=0.45)
-            if yolo_d is not None and yolo_c >= 0.55:
-                winner_denom = yolo_d
-                confidence = yolo_c
-                det_source = "RUPEESCAN_YOLO"
-                if yolo_box is not None:
-                    bbox = yolo_box
-
-        if run_ref_match and det_source != "RUPEESCAN_YOLO":
-            ref_denom, ref_conf, _, matched_is_coin = self._match_reference_notes(highres_crop, is_circular=is_coin_candidate)
-            if ref_denom is None and area_ratio < 0.70 and not is_coin_candidate:
-                fx1, fy1, fx2, fy2 = int(rx1 * sx), int(ry1 * sy), int(rx2 * sx), int(ry2 * sy)
-                ref_denom, ref_conf, _, matched_is_coin = self._match_reference_notes(frame_bgr[fy1:fy2, fx1:fx2], is_circular=False)
-
-            if ref_denom is not None and ref_conf >= 0.78:
-                winner_denom = ref_denom
-                confidence = ref_conf
-                det_source = "OPENCV_REF_MATCH"
-
-        # 6. Run RapidOCR when requested and reference match is absent or borderline
-        if use_ocr and _OCR_ENGINE is not None and (det_source != "OPENCV_REF_MATCH" or confidence < 0.86):
-            ocr_denom, ocr_conf, has_curr, serial_found = run_ocr_on_note(highres_crop, allow_single_digit=is_coin_candidate)
-
-            if ocr_denom is None and highres_crop.size > 0 and self._allow_180_pass:
-                if bh > bw * 1.05:
-                    rot_candidates = (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180)
-                else:
-                    rot_candidates = (cv2.ROTATE_180, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                for rot_code in rot_candidates:
-                    rotated = cv2.rotate(highres_crop, rot_code)
-                    ocr_denom, ocr_conf, has_curr2, serial_found2 = run_ocr_on_note(rotated, allow_single_digit=is_coin_candidate)
-                    has_curr = has_curr or has_curr2
-                    serial_found = serial_found or serial_found2
-                    if ocr_denom is not None:
+        if allow_closeup_fallback and (best_det is None or best_det.conf < 0.55):
+            for rot_code in (cv2.ROTATE_180, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+                rot_frame = cv2.rotate(frame_bgr, rot_code)
+                rot_res, rot_roi, rot_rect = self._extract_roi(rot_frame)
+                rot_edges = cv2.Canny(cv2.cvtColor(cv2.GaussianBlur(rot_roi, (5, 5), 0), cv2.COLOR_BGR2GRAY), 55, 150)
+                rdets = self._run_yolo_onnx(rot_frame, rot_res, rot_edges, conf_thresh=0.48, roi_rect=rot_rect)
+                if rdets and (best_det is None or rdets[0].conf > best_det.conf):
+                    best_det = _YoloDet(
+                        denom=rdets[0].denom,
+                        conf=rdets[0].conf,
+                        bbox=(rx1, ry1, rx2 - rx1, ry2 - ry1),
+                        center=((rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5),
+                        box_ed=rdets[0].box_ed,
+                    )
+                    det_source = "ONNX_YOLO"
+                    if best_det.conf >= 0.72:
                         break
 
-            # If tight contour crop clipped corner numerals, try full ROI once
-            if ocr_denom is None and area_ratio < 0.70 and not is_coin_candidate:
-                fx1, fy1, fx2, fy2 = int(rx1 * sx), int(ry1 * sy), int(rx2 * sx), int(ry2 * sy)
-                full_roi = frame_bgr[fy1:fy2, fx1:fx2]
-                ocr_denom, ocr_conf, has_curr3, serial_found3 = run_ocr_on_note(full_roi, allow_single_digit=False)
-                has_curr = has_curr or has_curr3
-                serial_found = serial_found or serial_found3
+        winner_denom: int | None = best_det.denom if best_det else None
+        confidence: float = best_det.conf if best_det else 0.0
+        bbox: tuple[int, int, int, int] | None = best_det.bbox if best_det else None
+        serial_found: str | None = None
 
-            if ocr_denom is not None:
-                # Prevent random non-currency photos (e.g. calendars/shirts) from locking on OCR alone without RBI/RUPEE words or color match
-                # (Verified circular coins are allowed to confirm via coin OCR numerals 1,2,5,10,20 directly)
-                color_agrees = (winner_denom == ocr_denom)
-                if is_coin_candidate and ocr_denom in {1, 2, 5, 10, 20}:
-                    ocr_conf = max(ocr_conf, 0.80)
-                elif not has_curr and not color_agrees and det_source != "OPENCV_REF_MATCH":
-                    ocr_conf = min(ocr_conf, 0.62)
-                elif ocr_denom in {10, 20, 50} and not has_curr and winner_denom is not None and winner_denom != ocr_denom:
-                    ocr_conf = min(ocr_conf, 0.64)
-                if det_source != "OPENCV_REF_MATCH" or ocr_denom == winner_denom or (has_curr and ocr_conf >= 0.88):
-                    winner_denom = ocr_denom
-                    confidence = max(confidence, ocr_conf) if ocr_denom == winner_denom else ocr_conf
-                    det_source = "OPENCV_OCR"
+        # 2. SIFT confirmation when YOLO is absent or borderline (<0.65)
+        if run_ref_match and (winner_denom is None or confidence < 0.65):
+            orig_h, orig_w = frame_bgr.shape[:2]
+            sx, sy = orig_w / 480.0, orig_h / 270.0
+            bx, by, bw, bh = bbox if bbox is not None else (rx1, ry1, rx2 - rx1, ry2 - ry1)
+            crop = frame_bgr[
+                max(0, int((by - 12) * sy)):min(orig_h, int((by + bh + 12) * sy)),
+                max(0, int((bx - 12) * sx)):min(orig_w, int((bx + bw + 12) * sx)),
+            ]
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                if winner_denom is None or ref_d == winner_denom or confidence < 0.55:
+                    winner_denom = ref_d
+                    confidence = max(confidence, ref_c)
+                    det_source = "ONNX_YOLO+SIFT" if best_det else "OPENCV_REF_MATCH"
+                    if bbox is None:
+                        bbox = (rx1, ry1, rx2 - rx1, ry2 - ry1)
 
-        is_coin_final = bool(matched_is_coin or is_coin_candidate or (winner_denom in {1, 2, 5}))
-        currency_type = "coin" if is_coin_final else "note"
-        spec = BANKNOTE_SPECS.get(winner_denom) if winner_denom else None
-        display_name = (f"₹{winner_denom} Coin" if is_coin_final else spec["name"]) if (spec and winner_denom) else None
+        # 3. Manual-only OCR helper (strictly requires RBI/RUPEE text verification)
+        if use_ocr and _OCR_ENGINE is not None and (winner_denom is None or confidence < 0.65):
+            orig_h, orig_w = frame_bgr.shape[:2]
+            sx, sy = orig_w / 480.0, orig_h / 270.0
+            bx, by, bw, bh = bbox if bbox is not None else (rx1, ry1, rx2 - rx1, ry2 - ry1)
+            crop = frame_bgr[
+                max(0, int(by * sy)):min(orig_h, int((by + bh) * sy)),
+                max(0, int(bx * sx)):min(orig_w, int((bx + bw) * sx)),
+            ]
+            ocr_d, ocr_c, has_curr, serial_found = run_ocr_on_note(crop)
+            if ocr_d is None and allow_closeup_fallback and crop.size > 0:
+                for rot_code in (cv2.ROTATE_180, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+                    ocr_d, ocr_c, has_curr2, serial_found2 = run_ocr_on_note(cv2.rotate(crop, rot_code))
+                    has_curr = has_curr or has_curr2
+                    serial_found = serial_found or serial_found2
+                    if ocr_d is not None:
+                        break
+            if ocr_d is not None and (has_curr or ocr_d == winner_denom):
+                winner_denom = ocr_d
+                confidence = max(confidence, ocr_c)
+                det_source = "MANUAL_OCR_VERIFIED"
+                if bbox is None:
+                    bbox = (rx1, ry1, rx2 - rx1, ry2 - ry1)
+
+        spec = BANKNOTE_SPECS.get(winner_denom) if winner_denom is not None else None
+        note_present = winner_denom is not None
 
         return {
-            "note_present": True,
-            "is_exit_clear": False,
+            "note_present": note_present,
+            "is_exit_clear": not note_present,
             "denomination": winner_denom,
-            "currency_type": currency_type if winner_denom else None,
-            "name": display_name,
+            "currency_type": "note" if winner_denom else None,
+            "name": spec["name"] if spec else None,
             "color_hex": spec["color_hex"] if spec else "#f59e0b",
             "confidence": round(confidence, 3),
             "detection_source": det_source if spec else None,
             "serial_snippet": serial_found,
-            "fg_pct": round(area_ratio * 100, 1),
-            "edge_pct": round(edge_density * 100, 1),
+            "fg_pct": fg_pct,
+            "edge_pct": edge_pct,
             "bbox": bbox,
             "resized": resized,
             "roi_rect": (rx1, ry1, rx2, ry2),
-            "status_text": f"{display_name} ({round(confidence * 100)}%)" if display_name else "Reading Currency on Belt...",
+            "status_text": f"{spec['name']} ({round(confidence * 100)}%)" if spec else (
+                "Belt Clear - Ready" if belt_baseline is not None else "Ready - Pass Notes Across Belt"
+            ),
         }
+
+    def _confirm_or_sift_yolo_det(self, frame_bgr, det: _YoloDet) -> tuple[int | None, float, str | None]:
+        """
+        Accepts ONNX YOLO directly (>=0.45).
+        If YOLO is borderline (0.36..0.44), verifies with SIFT reference matching before accepting.
+        """
+        if det.conf >= 0.45:
+            return det.denom, det.conf, "ONNX_YOLO"
+
+        orig_h, orig_w = frame_bgr.shape[:2]
+        sx, sy = orig_w / 480.0, orig_h / 270.0
+        bx, by, bw, bh = det.bbox
+        crop = frame_bgr[
+            max(0, int((by - 10) * sy)):min(orig_h, int((by + bh + 10) * sy)),
+            max(0, int((bx - 10) * sx)):min(orig_w, int((bx + bw + 10) * sx)),
+        ]
+        ref_d, ref_c = self._match_reference_notes(crop)
+        if ref_d == det.denom and ref_c >= 0.78:
+            return det.denom, max(det.conf, 0.80), "ONNX_YOLO+SIFT"
+        return None, 0.0, None
 
     def process_conveyor_frame(self, frame_bgr, device_id: str = "default", mode: str = "conveyor"):
         """
-        High-speed (<15ms/frame) Conveyor Belt Exit-Gate State Machine.
-        Locks & counts in 2 fast frames (~60-120ms total) using White-Patch Normalized OpenCV,
-        only invoking OCR if confidence is borderline!
+        Real-time ONNX Runtime YOLOv10n conveyor tracker:
+        - Never runs OCR during continuous scanning (<50ms/frame).
+        - Requires YOLO banknote detection + >=2 consecutive frames confirmation.
+        - Persistent IoU/centroid tracking + validated exit-zone one-shot deposit emission.
+        - Never overwrites empty-belt baseline while a note or track is present.
         """
+        if mode != "conveyor":
+            with self._lock:
+                state = self._get_state(device_id)
+                res = self.analyze_image_raw(
+                    frame_bgr,
+                    belt_baseline=state["belt_baseline"],
+                    use_ocr=False,
+                    allow_closeup_fallback=False,
+                    run_ref_match=True,
+                )
+                res["conveyor_state"] = state["conveyor_state"]
+                res["belt_calibrated"] = state["belt_baseline"] is not None
+                res["last_counted_denom"] = state["last_counted_denom"]
+                res["new_deposit"] = None
+                return res
+
         with self._lock:
             state = self._get_state(device_id)
-            c_state = state["conveyor_state"]
+            resized, roi, roi_rect = self._extract_roi(frame_bgr)
+            rx1, ry1, rx2, ry2 = roi_rect
+            roi_blur = cv2.GaussianBlur(roi, (5, 5), 0)
+            roi_gray = cv2.cvtColor(roi_blur, cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(roi_gray, 55, 150)
 
-            # Fast (<5ms) foreground check first; only run SIFT reference match when actively scanning or previewing
-            res = self.analyze_image_raw(
-                frame_bgr,
-                belt_baseline=state["belt_baseline"],
-                use_ocr=False,
-                allow_closeup_fallback=False,
-                run_ref_match=(c_state == "SCANNING_NOTE" or mode != "conveyor"),
-            )
+            fg_mask = self._compute_fg_mask(resized, roi_blur, state["belt_baseline"], roi_rect)
+            fg_pct = round(float(np.mean(fg_mask > 0)) * 100.0, 1)
+            edge_pct = round(float(np.mean(edges > 0)) * 100.0, 1)
 
-            new_deposit = None
-
-            if mode == "conveyor":
-                if c_state == "BELT_CLEAR":
-                    state["last_ocr_result"] = None
-                    # Auto-calibrate on first empty background frame, OR start scanning immediately if YOLO sees a note
-                    if state["belt_baseline"] is None and not res["note_present"]:
-                        yolo_d, yolo_c, yolo_box = (
-                            self._run_rupeescan_yolo(frame_bgr, conf_thresh=0.48)
-                            if self._yolo is not None
-                            else (None, 0.0, None)
+            # 1. Run ONNX YOLO detection (<45ms)
+            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.36, roi_rect=roi_rect)
+            valid_dets: list[_YoloDet] = []
+            for det in raw_dets:
+                if state["belt_baseline"] is not None:
+                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.08:
+                        continue
+                d_val, d_conf, d_src = self._confirm_or_sift_yolo_det(frame_bgr, det)
+                if d_val is not None and d_src is not None:
+                    valid_dets.append(
+                        _YoloDet(
+                            denom=d_val,
+                            conf=d_conf,
+                            bbox=det.bbox,
+                            center=det.center,
+                            box_ed=det.box_ed,
+                            source=d_src,
                         )
-                        if yolo_d is not None and yolo_c >= 0.50:
-                            res["note_present"] = True
-                            res["denomination"] = yolo_d
-                            res["confidence"] = yolo_c
-                            res["detection_source"] = "RUPEESCAN_YOLO"
-                            if yolo_box is not None:
-                                res["bbox"] = yolo_box
-                        else:
-                            _, roi_auto, _ = self._extract_roi(frame_bgr)
-                            state["belt_baseline"] = cv2.GaussianBlur(roi_auto, (7, 7), 0)
-
-                    if res["note_present"]:
-                        state["conveyor_state"] = "SCANNING_NOTE"
-                        state["vote_buffer"] = []
-                        state["scan_frames"] = 1
-                        if res["detection_source"] == "RUPEESCAN_YOLO" and res["denomination"] and res["confidence"] >= 0.55:
-                            state["vote_buffer"].append((res["denomination"], res["confidence"]))
-                        elif res["detection_source"] == "OPENCV_REF_MATCH" and res["denomination"] and res["confidence"] >= 0.78:
-                            state["vote_buffer"].append((res["denomination"], res["confidence"]))
-                        elif _OCR_ENGINE is None and res["denomination"] and res["confidence"] >= 0.72:
-                            state["vote_buffer"] = [(res["denomination"], res["confidence"])]
-
-                elif c_state == "SCANNING_NOTE":
-                    if not res["note_present"]:
-                        state["conveyor_state"] = "BELT_CLEAR"
-                        state["vote_buffer"] = []
-                        state["scan_frames"] = 0
-                        state["last_ocr_result"] = None
-                    else:
-                        state["scan_frames"] += 1
-                        if res["detection_source"] == "RUPEESCAN_YOLO" and res["denomination"] and res["confidence"] >= 0.55:
-                            # Lock in ~140-220ms (1/4th second): 2 votes if conf>=0.72, else 1 vote (locks on Frame 2!)
-                            weight_votes = 2 if res["confidence"] >= 0.72 else 1
-                            for _ in range(weight_votes):
-                                state["vote_buffer"].append((res["denomination"], res["confidence"]))
-                        elif res["detection_source"] == "OPENCV_REF_MATCH" and res["denomination"] and res["confidence"] >= 0.78:
-                            weight_votes = 2 if res["confidence"] >= 0.82 else 1
-                            for _ in range(weight_votes):
-                                state["vote_buffer"].append((res["denomination"], res["confidence"]))
-                        elif _OCR_ENGINE is not None:
-                            # Fallback/disambiguate with RapidOCR when YOLO & reference match are uncertain
-                            now = time.time()
-                            if state["scan_frames"] >= 2 and (now - state["last_ocr_at"]) >= 0.25:
-                                res_ocr = self.analyze_image_raw(
-                                    frame_bgr,
-                                    belt_baseline=state["belt_baseline"],
-                                    use_ocr=True,
-                                    allow_closeup_fallback=False
-                                )
-                                state["last_ocr_at"] = time.time()
-                                res = res_ocr
-                                if res_ocr["detection_source"] in {"OPENCV_OCR", "OPENCV_REF_MATCH", "RUPEESCAN_YOLO"} and res_ocr["denomination"] and res_ocr["confidence"] >= 0.75:
-                                    state["last_ocr_result"] = (
-                                        res_ocr["denomination"],
-                                        res_ocr["confidence"],
-                                        res_ocr.get("serial_snippet"),
-                                    )
-                                    weight_votes = 2 if res_ocr["confidence"] >= 0.85 else 1
-                                    for _ in range(weight_votes):
-                                        state["vote_buffer"].append((res_ocr["denomination"], res_ocr["confidence"]))
-                                    if res_ocr.get("serial_snippet"):
-                                        state["last_serial"] = res_ocr["serial_snippet"]
-                        elif res["denomination"] and res["confidence"] >= 0.72:
-                            state["vote_buffer"].append((res["denomination"], res["confidence"]))
-
-                        # Auto-refresh stale belt_baseline if camera moved/shook and no currency matched after 5 frames (eliminates manual Re-Calibrate!)
-                        if not state["vote_buffer"] and state["scan_frames"] >= 5:
-                            _, roi_auto, _ = self._extract_roi(frame_bgr)
-                            state["belt_baseline"] = cv2.GaussianBlur(roi_auto, (7, 7), 0)
-                            state["conveyor_state"] = "BELT_CLEAR"
-                            state["scan_frames"] = 0
-                            state["last_ocr_result"] = None
-
-                        counts = {}
-                        scores = {}
-                        for d, sc in state["vote_buffer"]:
-                            counts[d] = counts.get(d, 0) + 1
-                            scores[d] = scores.get(d, 0.0) + sc
-
-                        if counts:
-                            winner = max(counts, key=lambda k: counts[k])
-                            if counts[winner] >= 2:
-                                avg_conf = scores[winner] / counts[winner]
-                                state["conveyor_state"] = "NOTE_LOCKED"
-                                state["vote_buffer"] = []
-                                state["scan_frames"] = 0
-                                state["exit_clear_streak"] = 0
-                                state["last_counted_denom"] = winner
-                                state["last_counted_at"] = time.time()
-                                rx1, ry1, rx2, ry2 = res["roi_rect"]
-                                roi_crop = res["resized"][ry1:ry2, rx1:rx2]
-                                state["locked_thumb"] = cv2.resize(
-                                    cv2.cvtColor(roi_crop, cv2.COLOR_BGR2GRAY),
-                                    (64, 36),
-                                    interpolation=cv2.INTER_AREA
-                                )
-
-                                spec = BANKNOTE_SPECS[winner]
-                                ctype = res.get("currency_type") or ("coin" if winner in {1, 2, 5} else "note")
-                                cname = f"₹{winner} Coin" if ctype == "coin" else spec["name"]
-                                new_deposit = {
-                                    "denomination": winner,
-                                    "currency_type": ctype,
-                                    "name": cname,
-                                    "color_hex": spec["color_hex"],
-                                    "confidence": round(max(0.88, avg_conf), 2),
-                                    "serial_snippet": state["last_serial"],
-                                    "scan_token": f"CV_{int(time.time() * 1000)}_{winner}",
-                                }
-
-                elif c_state == "NOTE_LOCKED":
-                    # Unlock when belt clears, OR note/coin changed (>=0.9s), OR YOLO confirms note left frame
-                    elapsed = time.time() - state["last_counted_at"]
-                    bx, by, bw, bh = res["bbox"] if res.get("bbox") else res["roi_rect"]
-                    if not res.get("bbox"):
-                        rx1, ry1, rx2, ry2 = res["roi_rect"]
-                        bx, by, bw, bh = rx1, ry1, rx2 - rx1, ry2 - ry1
-                    rx1, ry1, rx2, ry2 = res["roi_rect"]
-                    roi_crop = res["resized"][ry1:ry2, rx1:rx2]
-                    curr_thumb = cv2.resize(
-                        cv2.cvtColor(roi_crop, cv2.COLOR_BGR2GRAY),
-                        (64, 36),
-                        interpolation=cv2.INTER_AREA
                     )
-                    pct_changed = 0.0
-                    if state["locked_thumb"] is not None:
-                        diff_mask = cv2.absdiff(curr_thumb, state["locked_thumb"]) >= 18
-                        roi_area = max(1.0, float((rx2 - rx1) * (ry2 - ry1)))
-                        note_frac = min(1.0, max(0.15, float(bw * bh) / roi_area))
-                        pct_changed = float(np.mean(diff_mask)) / note_frac
 
-                    swapped_note = elapsed >= 0.9 and pct_changed >= 0.14
-                    yolo_cleared = False
-                    if not swapped_note and not res["is_exit_clear"] and elapsed >= 1.2 and self._yolo is not None:
-                        yd, yc, _ = self._run_rupeescan_yolo(frame_bgr, conf_thresh=0.45)
-                        if yd != state["last_counted_denom"] or yc < 0.45:
-                            yolo_cleared = True
-
-                    if res["is_exit_clear"] or swapped_note or yolo_cleared:
-                        state["exit_clear_streak"] += 1
-                        if swapped_note or yolo_cleared or state["exit_clear_streak"] >= 2:
-                            state["conveyor_state"] = "BELT_CLEAR"
-                            state["vote_buffer"] = []
-                            state["scan_frames"] = 0
-                            state["exit_clear_streak"] = 0
-                            state["last_counted_denom"] = None
-                            state["last_serial"] = None
-                            state["last_ocr_result"] = None
-                            state["locked_thumb"] = None
-                            if res["is_exit_clear"] or yolo_cleared:
-                                _, roi_auto, _ = self._extract_roi(frame_bgr)
-                                state["belt_baseline"] = cv2.GaussianBlur(roi_auto, (7, 7), 0)
+            # 2. Safe Empty-Belt Auto-Calibration ONLY when belt is genuinely empty & steady
+            # NEVER overwrite belt_baseline if any note or tracked object is present!
+            if state["belt_baseline"] is None:
+                if not raw_dets and not state["tracks"]:
+                    prev_g = state["prev_empty_roi"]
+                    steady = False
+                    if prev_g is not None and prev_g.shape == roi_gray.shape:
+                        motion = float(np.mean(cv2.absdiff(roi_gray, prev_g)))
+                        steady = motion < 6.5
+                    state["prev_empty_roi"] = roi_gray.copy()
+                    if steady:
+                        state["empty_streak"] += 1
                     else:
-                        state["exit_clear_streak"] = 0
-            else:
-                # Preview mode: periodically verify note with RapidOCR and reuse recent OCR reading cleanly
-                if res["note_present"] and _OCR_ENGINE is not None:
-                    now = time.time()
-                    if (now - state["last_ocr_at"]) >= 0.65:
-                        res_ocr = self.analyze_image_raw(
-                            frame_bgr,
-                            belt_baseline=state["belt_baseline"],
-                            use_ocr=True,
-                            allow_closeup_fallback=True
-                        )
-                        state["last_ocr_at"] = time.time()
-                        res = res_ocr
-                        if res_ocr["detection_source"] == "OPENCV_OCR" and res_ocr["denomination"]:
-                            state["last_ocr_result"] = (
-                                res_ocr["denomination"],
-                                res_ocr["confidence"],
-                                res_ocr.get("serial_snippet"),
-                            )
-                    elif state["last_ocr_result"] is not None:
-                        ocr_d, ocr_c, ocr_s = state["last_ocr_result"]
-                        spec = BANKNOTE_SPECS.get(ocr_d)
-                        if spec:
-                            res["denomination"] = ocr_d
-                            res["name"] = spec["name"]
-                            res["color_hex"] = spec["color_hex"]
-                            res["confidence"] = ocr_c
-                            res["detection_source"] = "OPENCV_OCR"
-                            res["serial_snippet"] = ocr_s
-                            res["status_text"] = f"{spec['name']} ({round(ocr_c * 100)}%)"
-                elif not res["note_present"]:
-                    state["last_ocr_result"] = None
+                        state["empty_streak"] = 0
+                    if state["empty_streak"] >= 2:
+                        state["belt_baseline"] = cv2.GaussianBlur(roi, (7, 7), 0)
+                        state["empty_streak"] = 0
+                        state["prev_empty_roi"] = None
+                else:
+                    state["empty_streak"] = 0
+                    state["prev_empty_roi"] = None
 
-            res["conveyor_state"] = state["conveyor_state"]
-            res["belt_calibrated"] = state["belt_baseline"] is not None
-            res["last_counted_denom"] = state["last_counted_denom"]
-            res["new_deposit"] = new_deposit
-            return res
+            # 3. Persistent Multi-Object Track Matching (IoU + Centroid Distance)
+            tracks: list[_Track] = state["tracks"]
+            matched_track_idxs: set[int] = set()
+            matched_det_idxs: set[int] = set()
+            pairs: list[tuple[float, int, int]] = []
+
+            for ti, trk in enumerate(tracks):
+                tcx, tcy = trk.center
+                for di, det in enumerate(valid_dets):
+                    iou = _bbox_iou(trk.bbox, det.bbox)
+                    dcx, dcy = det.center
+                    dist = math.hypot(dcx - tcx, dcy - tcy)
+                    if iou >= 0.15 or dist <= 150.0:
+                        score = iou * 2.0 - (dist / 300.0)
+                        pairs.append((score, ti, di))
+
+            pairs.sort(key=lambda x: x[0], reverse=True)
+            for _, ti, di in pairs:
+                if ti in matched_track_idxs or di in matched_det_idxs:
+                    continue
+                matched_track_idxs.add(ti)
+                matched_det_idxs.add(di)
+
+                trk = tracks[ti]
+                det = valid_dets[di]
+                trk.missed = 0
+                trk.bbox = det.bbox
+                trk.center = det.center
+                trk.frames_seen += 1
+                trk.last_source = det.source
+
+                if not trk.counted:
+                    trk.votes.setdefault(det.denom, []).append(det.conf)
+                    if trk.confirmed_denom is None:
+                        top_d = max(trk.votes, key=lambda k: len(trk.votes[k]))
+                        c_list = trk.votes[top_d]
+                        avg_c = sum(c_list) / len(c_list)
+                        if len(c_list) >= 2 and avg_c >= 0.47 and max(c_list) >= 0.50:
+                            trk.confirmed_denom = top_d
+                            trk.confirmed_conf = round(avg_c, 3)
+
+            # Create new tracks for unmatched valid detections
+            for di, det in enumerate(valid_dets):
+                if di in matched_det_idxs:
+                    continue
+                dup_of_existing = False
+                for trk in tracks:
+                    if (
+                        _bbox_ios(det.bbox, trk.bbox) >= 0.45
+                        or _bbox_iou(trk.bbox, det.bbox) >= 0.25
+                        or (trk.counted and math.hypot(det.center[0] - trk.center[0], det.center[1] - trk.center[1]) <= 95.0)
+                    ):
+                        dup_of_existing = True
+                        break
+                if dup_of_existing:
+                    continue
+
+                dcx, dcy = det.center
+                new_trk = _Track(
+                    id=state["next_track_id"],
+                    bbox=det.bbox,
+                    center=det.center,
+                    first_center=(dcx, dcy),
+                    votes={det.denom: [det.conf]},
+                    last_source=det.source,
+                )
+                state["next_track_id"] += 1
+                tracks.append(new_trk)
+                matched_track_idxs.add(len(tracks) - 1)
+
+            # Increment missed count for unmatched existing tracks
+            for ti, trk in enumerate(tracks):
+                if ti not in matched_track_idxs:
+                    trk.missed += 1
+
+            # 4. Validated Exit-Zone Check & Single Deposit Emission
+            new_deposit: dict[str, Any] | None = None
+            core_x1, core_y1, core_x2, core_y2 = rx1 + 36, ry1 + 24, rx2 - 36, ry2 - 24
+            exit_x1, exit_y1, exit_x2, exit_y2 = rx1 + 42, ry1 + 28, rx2 - 42, ry2 - 28
+
+            surviving_tracks: list[_Track] = []
+            for trk in tracks:
+                cx, cy = trk.center
+                fx, fy = trk.first_center
+                if trk.missed == 0 and (core_x1 <= cx <= core_x2) and (core_y1 <= cy <= core_y2):
+                    trk.entered_core = True
+
+                moved_dist = math.hypot(cx - fx, cy - fy)
+                in_exit_band = (cx <= exit_x1 or cx >= exit_x2 or cy <= exit_y1 or cy >= exit_y2)
+
+                fg_in_last = self._box_fg_ratio(fg_mask, trk.bbox, roi_rect) if state["belt_baseline"] is not None else 0.0
+                exited_view = trk.missed >= 2 and (fg_in_last < 0.22 or trk.missed >= 3)
+                crossed_exit_band = (
+                    trk.missed == 0
+                    and in_exit_band
+                    and (trk.entered_core or moved_dist >= 22.0 or trk.frames_seen >= 4)
+                )
+
+                if crossed_exit_band or exited_view:
+                    trk.exit_streak += 1
+                else:
+                    trk.exit_streak = 0
+
+                should_credit = (
+                    new_deposit is None
+                    and not trk.counted
+                    and trk.confirmed_denom is not None
+                    and (
+                        exited_view
+                        or (crossed_exit_band and trk.exit_streak >= 2)
+                    )
+                )
+
+                if should_credit and trk.confirmed_denom is not None:
+                    trk.counted = True
+                    denom = trk.confirmed_denom
+                    spec = BANKNOTE_SPECS[denom]
+                    conf = round(max(0.86, trk.confirmed_conf), 2)
+                    state["last_counted_denom"] = denom
+                    state["last_counted_at"] = time.time()
+                    new_deposit = {
+                        "denomination": denom,
+                        "currency_type": "note",
+                        "name": spec["name"],
+                        "color_hex": spec["color_hex"],
+                        "confidence": conf,
+                        "serial_snippet": None,
+                        "scan_token": f"CV_{int(time.time() * 1000)}_{trk.id}_{denom}",
+                    }
+
+                max_miss = 8 if (not trk.counted and fg_in_last >= 0.20) else (3 if not trk.counted else 4)
+                if trk.missed < max_miss:
+                    surviving_tracks.append(trk)
+
+            state["tracks"] = surviving_tracks
+
+            # 5. Compute HUD state & primary active note info
+            active_tracks = [t for t in surviving_tracks if t.missed == 0]
+            confirmed_tracks = [t for t in surviving_tracks if t.confirmed_denom is not None]
+
+            primary_denom: int | None = None
+            primary_conf: float = 0.0
+            primary_bbox: tuple[int, int, int, int] | None = None
+            primary_source: str | None = None
+
+            if new_deposit is not None:
+                primary_denom = int(new_deposit["denomination"])
+                primary_conf = float(new_deposit["confidence"])
+                c_state = "NOTE_LOCKED"
+                status_text = f"+₹{primary_denom} Counted Once!"
+                if active_tracks:
+                    primary_bbox = active_tracks[0].bbox
+            elif confirmed_tracks:
+                focus_trk = confirmed_tracks[0]
+                primary_denom = focus_trk.confirmed_denom
+                primary_conf = focus_trk.confirmed_conf
+                primary_bbox = focus_trk.bbox if focus_trk.missed == 0 else None
+                primary_source = focus_trk.last_source
+                c_state = "NOTE_LOCKED"
+                status_text = (
+                    f"₹{primary_denom} Counted — Clear Belt"
+                    if focus_trk.counted
+                    else f"Confirmed ₹{primary_denom} ({round(primary_conf * 100)}%) — Exit Gate"
+                )
+            elif active_tracks:
+                focus_trk = active_tracks[0]
+                top_d = max(focus_trk.votes, key=lambda k: len(focus_trk.votes[k]))
+                c_list = focus_trk.votes[top_d]
+                primary_denom = top_d
+                primary_conf = round(sum(c_list) / len(c_list), 3)
+                primary_bbox = focus_trk.bbox
+                primary_source = focus_trk.last_source
+                c_state = "SCANNING_NOTE"
+                status_text = f"Verifying ₹{primary_denom} ({len(c_list)}/2)..."
+            else:
+                c_state = "BELT_CLEAR"
+                status_text = "Belt Clear - Ready" if state["belt_baseline"] is not None else "Ready - Pass Notes Across Belt"
+
+            state["conveyor_state"] = c_state
+            spec = BANKNOTE_SPECS.get(primary_denom) if primary_denom is not None else None
+
+            return {
+                "note_present": bool(active_tracks or new_deposit),
+                "is_exit_clear": c_state == "BELT_CLEAR",
+                "denomination": primary_denom,
+                "currency_type": "note" if primary_denom else None,
+                "name": spec["name"] if spec else None,
+                "color_hex": spec["color_hex"] if spec else "#f59e0b",
+                "confidence": primary_conf,
+                "detection_source": primary_source or ("ONNX_YOLO" if new_deposit else None),
+                "serial_snippet": None,
+                "fg_pct": fg_pct,
+                "edge_pct": edge_pct,
+                "bbox": primary_bbox,
+                "resized": resized,
+                "roi_rect": roi_rect,
+                "conveyor_state": c_state,
+                "belt_calibrated": state["belt_baseline"] is not None,
+                "last_counted_denom": state["last_counted_denom"],
+                "new_deposit": new_deposit,
+                "status_text": status_text,
+            }
 
     @staticmethod
     def draw_hud(analysis_result):
@@ -1070,8 +1067,7 @@ class IndianCurrencyDetector:
 
         cv2.rectangle(frame, (0, 0), (480, 34), (15, 23, 42), -1)
         label = analysis_result.get("status_text", "Scanning...")
-        if c_state == "NOTE_LOCKED" and analysis_result.get("last_counted_denom"):
-            label = f"COUNTED Rs.{analysis_result['last_counted_denom']} ONCE - WAIT BELT EXIT"
+        if analysis_result.get("new_deposit"):
+            label = f"COUNTED Rs.{analysis_result['new_deposit']['denomination']} ONCE!"
         cv2.putText(frame, label, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
-
         return frame
