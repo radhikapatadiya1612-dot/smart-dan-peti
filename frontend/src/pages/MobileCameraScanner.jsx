@@ -358,19 +358,19 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
     }
   }, []);
 
-  // Capture JPEG base64 frame preserving native aspect ratio (never squash portrait phone video)
+  // Capture JPEG base64 frame preserving native aspect ratio (640px max for fast Wi-Fi upload + exact YOLO 640x640 match)
   const captureVideoFrameBase64 = () => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.readyState < video.HAVE_ENOUGH_DATA) return null;
-    const vw = video.videoWidth || 960;
-    const vh = video.videoHeight || 540;
-    const scale = Math.min(1, 960 / Math.max(vw, vh));
+    const vw = video.videoWidth || 640;
+    const vh = video.videoHeight || 360;
+    const scale = Math.min(1, 640 / Math.max(vw, vh));
     canvas.width = Math.round(vw * scale);
     canvas.height = Math.round(vh * scale);
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/jpeg', 0.85);
+    return canvas.toDataURL('image/jpeg', 0.72);
   };
 
   // High-speed Browser-to-Flask OpenCV Vision Loop (~18 fps when belt clear)
@@ -427,7 +427,7 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
                 colorHex: '#10b981'
               });
               if (hapticEnabledRef.current) triggerHaptic('light');
-              bannerTimerRef.current = setTimeout(() => setScanBanner(null), 2400);
+              bannerTimerRef.current = setTimeout(() => setScanBanner(null), 1200);
             }
           }
 

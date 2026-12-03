@@ -1,6 +1,7 @@
 import re
 import math
 import time
+import pickle
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,6 +154,41 @@ def run_ocr_on_note(note_bgr):
         return None, 0.0, False, None
 
 
+def run_fast_numeral_ocr(note_bgr) -> tuple[int | None, float]:
+    """
+    Ultra-fast single-pass numeral OCR (~40-70ms) on a compact 360px note crop.
+    Reads printed denomination numbers (10, 20, 50, 100, 200, 500) to confirm
+    old/new notes when YOLO/SIFT is borderline.
+    """
+    if _OCR_ENGINE is None or note_bgr is None or note_bgr.size == 0:
+        return None, 0.0
+    try:
+        nh, nw = note_bgr.shape[:2]
+        max_dim = max(nh, nw)
+        if max_dim > 380:
+            s = 360.0 / max_dim
+            ocr_img = cv2.resize(note_bgr, (int(nw * s), int(nh * s)), interpolation=cv2.INTER_AREA)
+        elif max_dim < 240:
+            s = 280.0 / max(1, max_dim)
+            ocr_img = cv2.resize(note_bgr, (int(nw * s), int(nh * s)), interpolation=cv2.INTER_CUBIC)
+        else:
+            ocr_img = note_bgr
+
+        result, _ = _OCR_ENGINE(ocr_img, use_det=True, use_cls=False, use_rec=True)
+        denom_votes, denom_counts, has_curr, _ = _extract_ocr_votes(result)
+        if not denom_votes:
+            return None, 0.0
+        best_denom = max(denom_votes, key=lambda k: denom_votes[k])
+        hits = denom_counts[best_denom]
+        avg_conf = denom_votes[best_denom] / max(1, hits)
+        if has_curr or hits >= 2 or avg_conf >= 0.85:
+            conf = min(0.96, max(0.76, avg_conf))
+            return best_denom, round(conf, 3)
+        return None, 0.0
+    except Exception:
+        return None, 0.0
+
+
 def _load_onnx_yolo() -> tuple[ort.InferenceSession, str] | None:
     """
     Loads YOLOv10n ONNX model (cv_backend/models/rupeescan_best.onnx) via ONNX Runtime.
@@ -236,6 +272,7 @@ class _Track:
     exit_streak: int = 0
     missed: int = 0
     counted: bool = False
+    ocr_checked: bool = False
     last_source: str = "ONNX_YOLO"
 
 
@@ -248,6 +285,7 @@ class _DeviceState(TypedDict):
     conveyor_state: str
     last_counted_denom: int | None
     last_counted_at: float
+    clear_frames_since_count: int
 
 
 class IndianCurrencyDetector:
@@ -260,7 +298,7 @@ class IndianCurrencyDetector:
     def __init__(self):
         self._lock = threading.Lock()
         self._device_states: dict[str, _DeviceState] = {}
-        self._sift = getattr(cv2, "SIFT_create")(nfeatures=450)
+        self._sift = getattr(cv2, "SIFT_create")(nfeatures=300)
         self._bf = cv2.BFMatcher(cv2.NORM_L2)
         self._note_refs = self._load_reference_notes()
         self._yolo = _load_onnx_yolo()
@@ -276,37 +314,66 @@ class IndianCurrencyDetector:
         return hist
 
     def _load_reference_notes(self):
-        ref_dir = Path(__file__).resolve().parent / "reference_notes"
-        refs = []
+        base_dir = Path(__file__).resolve().parent
+        ref_dir = base_dir / "reference_notes"
+        cache_path = base_dir / "reference_notes_index.pkl"
         if not ref_dir.exists():
-            return refs
+            return []
 
-        for p in sorted(ref_dir.glob("*.*")):
-            if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-                continue
-            if "_coin_" in p.name.lower():
-                continue
+        note_files = [
+            p for p in sorted(ref_dir.glob("*.*"))
+            if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+            and "_coin_" not in p.name.lower()
+            and p.stem.split("_")[0].isdigit()
+            and int(p.stem.split("_")[0]) in VALID_DENOMS
+        ]
+        manifest = [(p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in note_files]
+
+        if cache_path.exists():
+            try:
+                with open(cache_path, "rb") as f:
+                    cached = pickle.load(f)
+                if cached.get("manifest") == manifest and cached.get("refs"):
+                    refs = cached["refs"]
+                    print(f"[Reference Notes] Loaded {len(refs)} pre-analyzed Indian banknotes (old + new) from cache.")
+                    return refs
+            except Exception:
+                pass
+
+        refs = []
+        for p in note_files:
             parts = p.stem.split("_")
-            if not parts or not parts[0].isdigit():
-                continue
             denom = int(parts[0])
-            if denom not in VALID_DENOMS:
-                continue
+            series = parts[1].lower() if len(parts) > 1 else "new"
+            side = parts[2].lower() if len(parts) > 2 else "front"
             img = cv2.imread(str(p), cv2.IMREAD_COLOR)
             if img is None:
                 continue
+            ih, iw = img.shape[:2]
+            if max(ih, iw) > 640:
+                s = 640.0 / max(ih, iw)
+                img = cv2.resize(img, (int(iw * s), int(ih * s)), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             kp, des = self._sift.detectAndCompute(gray, None)
             if des is not None and len(kp) >= 15:
+                pts = np.array([k.pt for k in kp], dtype=np.float32)
                 refs.append({
                     "name": p.name,
                     "denom": denom,
+                    "series": series,
+                    "side": side,
                     "shape": img.shape[:2],
-                    "kp": kp,
+                    "pts": pts,
                     "des": des,
                     "hist": self._compute_ab_hist(img),
                 })
-        print(f"[Reference Notes] Loaded {len(refs)} Indian banknote references for SIFT verification.")
+
+        try:
+            with open(cache_path, "wb") as f:
+                pickle.dump({"manifest": manifest, "refs": refs}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pass
+        print(f"[Reference Notes] Analyzed & cached {len(refs)} Indian banknotes (old + new, front + back).")
         return refs
 
     @staticmethod
@@ -329,17 +396,17 @@ class IndianCurrencyDetector:
         q_area = float(max(1, qh * qw))
         return (0.06 * q_area) <= area <= (5.0 * q_area)
 
-    def _match_reference_notes(self, note_bgr):
-        """SIFT + RANSAC convex homography + HSV verification for borderline banknotes."""
+    def _match_reference_notes(self, note_bgr, hint_denom: int | None = None):
+        """Fast color-shortlisted SIFT + RANSAC homography against pre-analyzed old/new banknotes."""
         if not self._note_refs or note_bgr is None or note_bgr.size == 0:
             return None, 0.0
 
         nh, nw = note_bgr.shape[:2]
-        if max(nh, nw) > 460:
-            s = 440.0 / max(nh, nw)
+        if max(nh, nw) > 360:
+            s = 340.0 / max(nh, nw)
             q_bgr = cv2.resize(note_bgr, (int(nw * s), int(nh * s)), interpolation=cv2.INTER_AREA)
-        elif max(nh, nw) < 260:
-            s = 300.0 / max(1, max(nh, nw))
+        elif max(nh, nw) < 220:
+            s = 240.0 / max(1, max(nh, nw))
             q_bgr = cv2.resize(note_bgr, (int(nw * s), int(nh * s)), interpolation=cv2.INTER_CUBIC)
         else:
             q_bgr = note_bgr
@@ -350,12 +417,28 @@ class IndianCurrencyDetector:
             return None, 0.0
 
         q_hist = self._compute_ab_hist(q_bgr)
+
+        # Fast (<0.2ms) color shortlist: top 6 color-similar references + all refs of hint_denom
+        scored_refs = []
+        for idx_r, ref in enumerate(self._note_refs):
+            corr = max(0.0, float(cv2.compareHist(q_hist, ref["hist"], cv2.HISTCMP_CORREL)))
+            scored_refs.append((corr, idx_r, ref))
+        scored_refs.sort(key=lambda x: x[0], reverse=True)
+
+        shortlist_idxs: set[int] = {item[1] for item in scored_refs[:6]}
+        if hint_denom is not None:
+            for idx_r, ref in enumerate(self._note_refs):
+                if ref["denom"] == hint_denom:
+                    shortlist_idxs.add(idx_r)
+
         candidates = []
-        for ref in self._note_refs:
+        for corr, idx_r, ref in scored_refs:
+            if idx_r not in shortlist_idxs:
+                continue
             matches = self._bf.knnMatch(qdes, ref["des"], k=2)
             good = [pair[0] for pair in matches if len(pair) == 2 and pair[0].distance < 0.74 * pair[1].distance]
             if len(good) >= 10:
-                candidates.append((len(good), ref, good))
+                candidates.append((len(good), corr, ref, good))
 
         if not candidates:
             return None, 0.0
@@ -367,18 +450,17 @@ class IndianCurrencyDetector:
         best_score = 0.0
         best_valid_geom = False
 
-        for good_cnt, ref, good in candidates[:4]:
+        for good_cnt, color_corr, ref, good in candidates[:2]:
             inliers = 0
             valid_geom = False
             if len(good) >= 8:
                 src_pts = np.array([qkp[m.queryIdx].pt for m in good], dtype=np.float32).reshape(-1, 1, 2)
-                dst_pts = np.array([ref["kp"][m.trainIdx].pt for m in good], dtype=np.float32).reshape(-1, 1, 2)
+                dst_pts = ref["pts"][[m.trainIdx for m in good]].reshape(-1, 1, 2)
                 M, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.5)
                 if mask is not None:
                     inliers = int(mask.sum())
                     valid_geom = self._is_valid_homography(M, ref["shape"], q_gray.shape)
 
-            color_corr = max(0.0, float(cv2.compareHist(q_hist, ref["hist"], cv2.HISTCMP_CORREL)))
             if color_corr < 0.12 and inliers < 18:
                 continue
             geom_bonus = 1.25 if valid_geom else 0.75
@@ -414,6 +496,7 @@ class IndianCurrencyDetector:
                 "conveyor_state": "BELT_CLEAR",
                 "last_counted_denom": None,
                 "last_counted_at": 0.0,
+                "clear_frames_since_count": 10,
             }
         return self._device_states[device_id]
 
@@ -549,7 +632,7 @@ class IndianCurrencyDetector:
             med_lum = float(np.median(sub_gray)) if sub_gray.size else 0.0
             p10, p90 = np.percentile(sub_gray, [10, 90]) if sub_gray.size else (0.0, 0.0)
 
-            if box_ed > 0.30 or box_ed < 0.005 or (float(p90) - float(p10)) < 20.0 or med_lum < 35.0:
+            if box_ed > 0.30 or box_ed < 0.012 or (float(p90) - float(p10)) < 28.0 or med_lum < 35.0:
                 continue
 
             detections.append(
@@ -691,10 +774,10 @@ class IndianCurrencyDetector:
             ]
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
-                if winner_denom is None or ref_d == winner_denom or confidence < 0.55:
+                if winner_denom is None or ref_d == winner_denom or confidence < 0.82:
                     winner_denom = ref_d
                     confidence = max(confidence, ref_c)
-                    det_source = "ONNX_YOLO+SIFT" if best_det else "OPENCV_REF_MATCH"
+                    det_source = "ONNX_YOLO+SIFT" if (best_det and ref_d == best_det.denom) else "OPENCV_REF_MATCH"
                     if bbox is None:
                         bbox = (rx1, ry1, rx2 - rx1, ry2 - ry1)
 
@@ -745,14 +828,59 @@ class IndianCurrencyDetector:
             ),
         }
 
+    @staticmethod
+    def _is_color_plausible(crop_bgr, denom: int) -> bool:
+        """Fast (<1ms) HSV sanity check so YOLO cannot mislabel grey ₹500 or lavender ₹100 as ₹20/₹10."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (64, 32), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h = hsv[:, :, 0]
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        valid = v >= 45
+        if int(np.sum(valid)) < 50:
+            return True
+        h, s = h[valid], s[valid]
+        if denom == 20:
+            # ₹20 (new lime-olive or old red-orange) must have high-sat lime (med_s>=54) or strong red-orange ink
+            lime_share = float(np.mean((h >= 28) & (h <= 72) & (s >= 42)))
+            red_share = float(np.mean(((h <= 14) | (h >= 165)) & (s >= 45)))
+            med_s = float(np.median(s))
+            return (lime_share >= 0.48 and med_s >= 54.0) or (red_share >= 0.25)
+        if denom == 500:
+            # ₹500 stone grey should not be overwhelmingly saturated green/yellow/cyan/purple
+            sat_high = float(np.mean(s >= 82))
+            med_s = float(np.median(s))
+            return sat_high < 0.42 and med_s < 75.0
+        if denom == 200:
+            warm_yellow = float(np.mean((h >= 10) & (h <= 32) & (s >= 35)))
+            lime_or_cyan = float(np.mean((h >= 42) & (h <= 115) & (s >= 45)))
+            return warm_yellow >= 0.14 and lime_or_cyan < 0.35
+        if denom == 100:
+            # ₹100 (new lavender/violet or old blue-grey): reject strong lime ₹20 or strong orange-yellow ₹200
+            lime_share = float(np.mean((h >= 28) & (h <= 70) & (s >= 48)))
+            orange_yellow = float(np.mean((h >= 10) & (h <= 30) & (s >= 55)))
+            return lime_share < 0.35 and orange_yellow < 0.35
+        if denom == 50:
+            cyan_or_pink = float(np.mean(((h >= 80) & (h <= 115) & (s >= 25)) | ((h >= 140) & (s >= 25))))
+            return cyan_or_pink >= 0.12
+        if denom == 10:
+            # Bright saffron/yellow ₹200, cyan ₹50, or lime ₹20 should not pass as darker chocolate-brown ₹10
+            bright_orange_yellow = float(np.mean((h >= 8) & (h <= 34) & (s >= 40)))
+            cyan_share = float(np.mean((h >= 82) & (h <= 112) & (s >= 35)))
+            lime_share = float(np.mean((h >= 30) & (h <= 70) & (s >= 48)))
+            med_v = float(np.median(v[valid]))
+            if (bright_orange_yellow >= 0.30 and med_v >= 155.0) or cyan_share >= 0.20 or lime_share >= 0.35:
+                return False
+            return True
+        return True
+
     def _confirm_or_sift_yolo_det(self, frame_bgr, det: _YoloDet) -> tuple[int | None, float, str | None]:
         """
-        Accepts ONNX YOLO directly (>=0.45).
-        If YOLO is borderline (0.36..0.44), verifies with SIFT reference matching before accepting.
+        Verifies ONNX YOLO with fast color plausibility + SIFT reference matching
+        so empty backgrounds never trigger and wrong denominations are corrected.
         """
-        if det.conf >= 0.45:
-            return det.denom, det.conf, "ONNX_YOLO"
-
         orig_h, orig_w = frame_bgr.shape[:2]
         sx, sy = orig_w / 480.0, orig_h / 270.0
         bx, by, bw, bh = det.bbox
@@ -760,9 +888,19 @@ class IndianCurrencyDetector:
             max(0, int((by - 10) * sy)):min(orig_h, int((by + bh + 10) * sy)),
             max(0, int((bx - 10) * sx)):min(orig_w, int((bx + bw + 10) * sx)),
         ]
-        ref_d, ref_c = self._match_reference_notes(crop)
-        if ref_d == det.denom and ref_c >= 0.78:
-            return det.denom, max(det.conf, 0.80), "ONNX_YOLO+SIFT"
+        plausible = self._is_color_plausible(crop, det.denom)
+        direct_thresh = 0.80 if det.denom in {10, 20} else 0.72
+        if det.conf >= direct_thresh and plausible:
+            return det.denom, det.conf, "ONNX_YOLO"
+
+        ref_d, ref_c = self._match_reference_notes(crop, hint_denom=det.denom)
+        if ref_d is not None and ref_c >= 0.80:
+            src = "ONNX_YOLO+SIFT" if ref_d == det.denom else "OPENCV_REF_MATCH"
+            return ref_d, max(det.conf if ref_d == det.denom else 0.0, ref_c), src
+
+        # Without SIFT agreement, only trust strong + color-plausible YOLO detections
+        if det.conf >= 0.66 and plausible:
+            return det.denom, det.conf, "ONNX_YOLO"
         return None, 0.0, None
 
     def process_conveyor_frame(self, frame_bgr, device_id: str = "default", mode: str = "conveyor"):
@@ -802,10 +940,10 @@ class IndianCurrencyDetector:
             edge_pct = round(float(np.mean(edges > 0)) * 100.0, 1)
 
             # 1. Run ONNX YOLO detection (<45ms)
-            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.36, roi_rect=roi_rect)
+            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.50, roi_rect=roi_rect)
             valid_dets: list[_YoloDet] = []
             for det in raw_dets:
-                if state["belt_baseline"] is not None:
+                if state["belt_baseline"] is not None and fg_pct < 75.0:
                     if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.08:
                         continue
                 d_val, d_conf, d_src = self._confirm_or_sift_yolo_det(frame_bgr, det)
@@ -820,6 +958,47 @@ class IndianCurrencyDetector:
                             source=d_src,
                         )
                     )
+
+            # 1b. SIFT fallback ONLY when a clear localized note-sized object is on a calibrated belt
+            if not valid_dets and state["belt_baseline"] is not None and (12.0 <= fg_pct <= 72.0) and edge_pct >= 2.5:
+                cnts, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if cnts:
+                    bc = max(cnts, key=cv2.contourArea)
+                    area_ratio = cv2.contourArea(bc) / max(1.0, float(roi_gray.size))
+                    if 0.10 <= area_ratio <= 0.72:
+                        bx, by, bw, bh = cv2.boundingRect(bc)
+                        orig_h, orig_w = frame_bgr.shape[:2]
+                        sx, sy = orig_w / 480.0, orig_h / 270.0
+                        fx, fy = rx1 + bx, ry1 + by
+                        crop = frame_bgr[
+                            max(0, int((fy - 10) * sy)):min(orig_h, int((fy + bh + 10) * sy)),
+                            max(0, int((fx - 10) * sx)):min(orig_w, int((fx + bw + 10) * sx)),
+                        ]
+                        ref_d, ref_c = self._match_reference_notes(crop)
+                        if ref_d is not None and ref_c >= 0.78:
+                            valid_dets.append(
+                                _YoloDet(
+                                    denom=ref_d,
+                                    conf=ref_c,
+                                    bbox=(fx, fy, bw, bh),
+                                    center=(fx + bw * 0.5, fy + bh * 0.5),
+                                    box_ed=edge_pct / 100.0,
+                                    source="OPENCV_REF_MATCH",
+                                )
+                            )
+                        elif edge_pct >= 3.5:
+                            ocr_d, ocr_c = run_fast_numeral_ocr(crop)
+                            if ocr_d is not None and ocr_c >= 0.82:
+                                valid_dets.append(
+                                    _YoloDet(
+                                        denom=ocr_d,
+                                        conf=ocr_c,
+                                        bbox=(fx, fy, bw, bh),
+                                        center=(fx + bw * 0.5, fy + bh * 0.5),
+                                        box_ed=edge_pct / 100.0,
+                                        source="FAST_NUMERAL_OCR",
+                                    )
+                                )
 
             # 2. Safe Empty-Belt Auto-Calibration ONLY when belt is genuinely empty & steady
             # NEVER overwrite belt_baseline if any note or tracked object is present!
@@ -876,11 +1055,24 @@ class IndianCurrencyDetector:
 
                 if not trk.counted:
                     trk.votes.setdefault(det.denom, []).append(det.conf)
+                    if trk.confirmed_denom is None and not trk.ocr_checked and det.conf < 0.74:
+                        trk.ocr_checked = True
+                        orig_h, orig_w = frame_bgr.shape[:2]
+                        sx, sy = orig_w / 480.0, orig_h / 270.0
+                        bx, by, bw, bh = det.bbox
+                        ocr_crop = frame_bgr[
+                            max(0, int(by * sy)):min(orig_h, int((by + bh) * sy)),
+                            max(0, int(bx * sx)):min(orig_w, int((bx + bw) * sx)),
+                        ]
+                        ocr_d, ocr_c = run_fast_numeral_ocr(ocr_crop)
+                        if ocr_d is not None:
+                            trk.votes.setdefault(ocr_d, []).append(ocr_c)
+                            trk.last_source = f"{det.source}+NUM_OCR"
                     if trk.confirmed_denom is None:
                         top_d = max(trk.votes, key=lambda k: len(trk.votes[k]))
                         c_list = trk.votes[top_d]
                         avg_c = sum(c_list) / len(c_list)
-                        if len(c_list) >= 2 and avg_c >= 0.47 and max(c_list) >= 0.50:
+                        if len(c_list) >= 2 and avg_c >= 0.58 and max(c_list) >= 0.62:
                             trk.confirmed_denom = top_d
                             trk.confirmed_conf = round(avg_c, 3)
 
@@ -907,6 +1099,8 @@ class IndianCurrencyDetector:
                     center=det.center,
                     first_center=(dcx, dcy),
                     votes={det.denom: [det.conf]},
+                    confirmed_denom=None,
+                    confirmed_conf=0.0,
                     last_source=det.source,
                 )
                 state["next_track_id"] += 1
@@ -920,8 +1114,8 @@ class IndianCurrencyDetector:
 
             # 4. Validated Exit-Zone Check & Single Deposit Emission
             new_deposit: dict[str, Any] | None = None
-            core_x1, core_y1, core_x2, core_y2 = rx1 + 36, ry1 + 24, rx2 - 36, ry2 - 24
-            exit_x1, exit_y1, exit_x2, exit_y2 = rx1 + 42, ry1 + 28, rx2 - 42, ry2 - 28
+            core_x1, core_y1, core_x2, core_y2 = rx1 + 48, ry1 + 30, rx2 - 48, ry2 - 30
+            exit_x1, exit_y1, exit_x2, exit_y2 = rx1 + 56, ry1 + 36, rx2 - 56, ry2 - 36
 
             surviving_tracks: list[_Track] = []
             for trk in tracks:
@@ -934,11 +1128,11 @@ class IndianCurrencyDetector:
                 in_exit_band = (cx <= exit_x1 or cx >= exit_x2 or cy <= exit_y1 or cy >= exit_y2)
 
                 fg_in_last = self._box_fg_ratio(fg_mask, trk.bbox, roi_rect) if state["belt_baseline"] is not None else 0.0
-                exited_view = trk.missed >= 2 and (fg_in_last < 0.22 or trk.missed >= 3)
+                exited_view = (trk.missed >= 1 and state["belt_baseline"] is not None and fg_in_last < 0.18) or (trk.missed >= 2)
                 crossed_exit_band = (
                     trk.missed == 0
                     and in_exit_band
-                    and (trk.entered_core or moved_dist >= 22.0 or trk.frames_seen >= 4)
+                    and (trk.entered_core or moved_dist >= 24.0)
                 )
 
                 if crossed_exit_band or exited_view:
@@ -946,13 +1140,18 @@ class IndianCurrencyDetector:
                 else:
                     trk.exit_streak = 0
 
+                since_last = time.time() - state["last_counted_at"]
+                ready_for_next = (since_last >= 1.1 and state["clear_frames_since_count"] >= 2) or (since_last >= 2.2)
+
                 should_credit = (
                     new_deposit is None
+                    and ready_for_next
                     and not trk.counted
+                    and trk.frames_seen >= 2
                     and trk.confirmed_denom is not None
                     and (
                         exited_view
-                        or (crossed_exit_band and trk.exit_streak >= 2)
+                        or crossed_exit_band
                     )
                 )
 
@@ -963,6 +1162,7 @@ class IndianCurrencyDetector:
                     conf = round(max(0.86, trk.confirmed_conf), 2)
                     state["last_counted_denom"] = denom
                     state["last_counted_at"] = time.time()
+                    state["clear_frames_since_count"] = 0
                     new_deposit = {
                         "denomination": denom,
                         "currency_type": "note",
@@ -973,11 +1173,18 @@ class IndianCurrencyDetector:
                         "scan_token": f"CV_{int(time.time() * 1000)}_{trk.id}_{denom}",
                     }
 
-                max_miss = 8 if (not trk.counted and fg_in_last >= 0.20) else (3 if not trk.counted else 4)
-                if trk.missed < max_miss:
-                    surviving_tracks.append(trk)
+                # Once counted, drop immediately as soon as the note leaves the frame (missed >= 1)
+                if trk.counted:
+                    if trk.missed == 0:
+                        surviving_tracks.append(trk)
+                else:
+                    max_miss = 5 if fg_in_last >= 0.25 else 2
+                    if trk.missed < max_miss:
+                        surviving_tracks.append(trk)
 
             state["tracks"] = surviving_tracks
+            if not raw_dets and not valid_dets and not surviving_tracks and new_deposit is None:
+                state["clear_frames_since_count"] += 1
 
             # 5. Compute HUD state & primary active note info
             active_tracks = [t for t in surviving_tracks if t.missed == 0]
