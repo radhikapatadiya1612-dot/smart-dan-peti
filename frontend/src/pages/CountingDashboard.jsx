@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import {
-  Coins,
   Banknote,
   Calendar,
   Clock,
@@ -25,21 +24,14 @@ import { api } from '../api/client';
 import { useNotification } from '../context/NotificationContext';
 import ConnectScannerModal from '../components/ConnectScannerModal';
 
-// Master Currency & Coin denominations specification (all zero counts baseline)
+// Master Banknote denominations specification (all zero counts baseline)
 const DEFAULT_DENOMINATIONS = [
-  // Notes
   { id: 'n500', name: '₹500 Note', value: 500, type: 'note', color: '#3b82f6', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
   { id: 'n200', name: '₹200 Note', value: 200, type: 'note', color: '#f59e0b', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
   { id: 'n100', name: '₹100 Note', value: 100, type: 'note', color: '#a855f7', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
   { id: 'n50',  name: '₹50 Note',  value: 50,  type: 'note', color: '#10b981', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
   { id: 'n20',  name: '₹20 Note',  value: 20,  type: 'note', color: '#ec4899', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
-  { id: 'n10',  name: '₹10 Note',  value: 10,  type: 'note', color: '#06b6d4', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
-  // Coins
-  { id: 'c20',  name: '₹20 Coin',  value: 20,  type: 'coin', color: '#eab308', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
-  { id: 'c10',  name: '₹10 Coin',  value: 10,  type: 'coin', color: '#14b8a6', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
-  { id: 'c5',   name: '₹5 Coin',   value: 5,   type: 'coin', color: '#38bdf8', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
-  { id: 'c2',   name: '₹2 Coin',   value: 2,   type: 'coin', color: '#94a3b8', daily: 0, weekly: 0, monthly: 0, yearly: 0 },
-  { id: 'c1',   name: '₹1 Coin',   value: 1,   type: 'coin', color: '#cbd5e1', daily: 0, weekly: 0, monthly: 0, yearly: 0 }
+  { id: 'n10',  name: '₹10 Note',  value: 10,  type: 'note', color: '#06b6d4', daily: 0, weekly: 0, monthly: 0, yearly: 0 }
 ];
 
 export default function CountingDashboard({ onOpenScanner }) {
@@ -47,7 +39,6 @@ export default function CountingDashboard({ onOpenScanner }) {
 
   const [denominations, setDenominations] = useState(DEFAULT_DENOMINATIONS);
   const [activePeriod, setActivePeriod] = useState('all'); // 'all' | 'daily' | 'weekly' | 'monthly' | 'yearly'
-  const [typeFilter, setTypeFilter] = useState('all'); // 'all' | 'note' | 'coin'
   const [showAddModal, setShowAddModal] = useState(false);
   const [showScannerModal, setShowScannerModal] = useState(false);
   const [modalPeriod, setModalPeriod] = useState('daily');
@@ -140,23 +131,18 @@ export default function CountingDashboard({ onOpenScanner }) {
   // Aggregate Calculations
   const totals = useMemo(() => {
     const res = {
-      daily: { notesCount: 0, notesAmount: 0, coinsCount: 0, coinsAmount: 0, totalCount: 0, totalAmount: 0 },
-      weekly: { notesCount: 0, notesAmount: 0, coinsCount: 0, coinsAmount: 0, totalCount: 0, totalAmount: 0 },
-      monthly: { notesCount: 0, notesAmount: 0, coinsCount: 0, coinsAmount: 0, totalCount: 0, totalAmount: 0 },
-      yearly: { notesCount: 0, notesAmount: 0, coinsCount: 0, coinsAmount: 0, totalCount: 0, totalAmount: 0 }
+      daily: { notesCount: 0, notesAmount: 0, totalCount: 0, totalAmount: 0 },
+      weekly: { notesCount: 0, notesAmount: 0, totalCount: 0, totalAmount: 0 },
+      monthly: { notesCount: 0, notesAmount: 0, totalCount: 0, totalAmount: 0 },
+      yearly: { notesCount: 0, notesAmount: 0, totalCount: 0, totalAmount: 0 }
     };
 
     ['daily', 'weekly', 'monthly', 'yearly'].forEach((p) => {
       denominations.forEach((item) => {
         const count = Number(item[p]) || 0;
         const amount = count * item.value;
-        if (item.type === 'note') {
-          res[p].notesCount += count;
-          res[p].notesAmount += amount;
-        } else {
-          res[p].coinsCount += count;
-          res[p].coinsAmount += amount;
-        }
+        res[p].notesCount += count;
+        res[p].notesAmount += amount;
         res[p].totalCount += count;
         res[p].totalAmount += amount;
       });
@@ -164,12 +150,6 @@ export default function CountingDashboard({ onOpenScanner }) {
 
     return res;
   }, [denominations]);
-
-  // Filtered denomination list
-  const filteredList = useMemo(() => {
-    if (typeFilter === 'all') return denominations;
-    return denominations.filter((d) => d.type === typeFilter);
-  }, [denominations, typeFilter]);
 
   // Handle count change from Add modal
   const handleSaveCounts = (e) => {
@@ -245,14 +225,13 @@ export default function CountingDashboard({ onOpenScanner }) {
     confirmAction({
       title: 'Reset Currency Counting Ledger?',
       message:
-        'Are you sure you want to reset all physical note and coin counts to default temple seed figures? This action will overwrite the current live tally across all periods.',
+        'Are you sure you want to reset all physical banknote counts to default temple seed figures? This action will overwrite the current live tally across all periods.',
       details: (
         <>
           <div style={{ fontWeight: 700, color: 'var(--text-gold)', marginBottom: '3px' }}>
             ✦ Baseline Verification Reset:
           </div>
           <div>• <strong>Banknotes:</strong> ₹500, ₹200, ₹100, ₹50, ₹20, ₹10</div>
-          <div>• <strong>Coins:</strong> ₹20, ₹10, ₹5, ₹2, ₹1</div>
           <div>• <strong>Audit Status:</strong> Re-aligns tallies with Sri Maha Mandir baseline ledger</div>
         </>
       ),
@@ -269,7 +248,7 @@ export default function CountingDashboard({ onOpenScanner }) {
           console.error('Backend sync on reset:', e);
         }
         notify.success(
-          'All physical cash and coin counts have been restored to default temple seed figures.',
+          'All physical banknote counts have been restored to default temple seed figures.',
           'Ledger Reset Successfully'
         );
         try {
@@ -334,22 +313,8 @@ export default function CountingDashboard({ onOpenScanner }) {
     ]);
 
     rows.push([
-      '"COINS SUBTOTAL"',
-      'COINS',
-      '-',
-      totals.daily.coinsCount,
-      totals.daily.coinsAmount,
-      totals.weekly.coinsCount,
-      totals.weekly.coinsAmount,
-      totals.monthly.coinsCount,
-      totals.monthly.coinsAmount,
-      totals.yearly.coinsCount,
-      totals.yearly.coinsAmount
-    ]);
-
-    rows.push([
-      '"GRAND TOTAL (NOTES + COINS)"',
-      'ALL',
+      '"GRAND TOTAL (BANKNOTES)"',
+      'BANKNOTES',
       '-',
       totals.daily.totalCount,
       totals.daily.totalAmount,
@@ -369,7 +334,7 @@ export default function CountingDashboard({ onOpenScanner }) {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    notify.success('Physical cash and coin counting ledger downloaded as CSV.', 'Export Complete');
+    notify.success('Physical banknote counting ledger downloaded as CSV.', 'Export Complete');
   };
 
   const currentDateStr = new Date().toLocaleDateString('en-IN', {
@@ -408,7 +373,7 @@ export default function CountingDashboard({ onOpenScanner }) {
               flexShrink: 0
             }}
           >
-            <Coins size={26} strokeWidth={2.4} />
+            <Banknote size={26} strokeWidth={2.4} />
           </div>
           <div style={{ minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
@@ -586,33 +551,20 @@ export default function CountingDashboard({ onOpenScanner }) {
                 Total <strong style={{ color: 'var(--text-primary)' }}>{period.data.totalCount.toLocaleString('en-IN')}</strong> pieces counted
               </div>
 
-              {/* Sub-total Breakdown Chips: Notes vs Coins */}
+              {/* Sub-total Breakdown Chip: Banknotes */}
               <div
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: '1fr 1fr',
-                  gap: '10px',
                   paddingTop: '14px',
                   borderTop: '1px solid var(--border-color)'
                 }}
               >
-                <div style={{ background: 'var(--bg-subbox)', padding: '10px 12px', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    <Banknote size={14} color="var(--blue)" />
-                    <span>Notes ({period.data.notesCount})</span>
+                <div style={{ background: 'var(--bg-subbox)', padding: '10px 14px', borderRadius: '12px', border: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 }}>
+                    <Banknote size={15} color="var(--blue)" />
+                    <span>Banknotes ({period.data.notesCount})</span>
                   </div>
-                  <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--blue)', marginTop: '3px' }}>
+                  <div style={{ fontSize: '1.05rem', fontWeight: 800, color: 'var(--blue)' }}>
                     ₹{period.data.notesAmount.toLocaleString('en-IN')}
-                  </div>
-                </div>
-
-                <div style={{ background: 'var(--bg-subbox)', padding: '10px 12px', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    <Coins size={14} color="var(--gold-primary)" />
-                    <span>Coins ({period.data.coinsCount})</span>
-                  </div>
-                  <div style={{ fontSize: '1rem', fontWeight: 800, color: 'var(--text-gold)', marginTop: '3px' }}>
-                    ₹{period.data.coinsAmount.toLocaleString('en-IN')}
                   </div>
                 </div>
               </div>
@@ -665,40 +617,29 @@ export default function CountingDashboard({ onOpenScanner }) {
           ))}
         </div>
 
-        {/* Currency Type Filter */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <span style={{ fontSize: '0.82rem', fontWeight: 800, color: 'var(--text-gold)', textTransform: 'uppercase', letterSpacing: '0.04em', marginRight: '6px' }}>
-            Currency Type:
+            Currency:
           </span>
-          {[
-            { id: 'all', label: 'All Items (11)' },
-            { id: 'note', label: 'Banknotes Only (6)' },
-            { id: 'coin', label: 'Coins Only (5)' }
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => setTypeFilter(tab.id)}
-              style={{
-                padding: '7px 14px',
-                borderRadius: '10px',
-                border: typeFilter === tab.id ? '1px solid var(--blue)' : '1px solid var(--border-color)',
-                background: typeFilter === tab.id ? 'var(--blue)' : 'var(--bg-subbox)',
-                color: typeFilter === tab.id ? '#ffffff' : 'var(--text-secondary)',
-                fontWeight: typeFilter === tab.id ? 800 : 600,
-                fontSize: '0.82rem',
-                cursor: 'pointer',
-                transition: 'all 0.15s ease'
-              }}
-            >
-              {tab.label}
-            </button>
-          ))}
+          <span
+            style={{
+              padding: '7px 14px',
+              borderRadius: '10px',
+              border: '1px solid var(--blue)',
+              background: 'var(--blue)',
+              color: '#ffffff',
+              fontWeight: 800,
+              fontSize: '0.82rem'
+            }}
+          >
+            Banknotes Only (6)
+          </span>
         </div>
       </div>
 
-      {/* 4. Currency Cards Grid: Banknotes & Coins */}
+      {/* 4. Currency Cards Grid: Banknotes Only */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))', gap: '18px' }}>
-        {filteredList.map((item) => {
+        {denominations.map((item) => {
           return (
             <div
               key={item.id}
@@ -714,7 +655,7 @@ export default function CountingDashboard({ onOpenScanner }) {
                     style={{
                       width: '46px',
                       height: '46px',
-                      borderRadius: item.type === 'coin' ? '50%' : '12px',
+                      borderRadius: '12px',
                       background: item.color,
                       color: '#ffffff',
                       display: 'flex',
@@ -722,18 +663,17 @@ export default function CountingDashboard({ onOpenScanner }) {
                       justifyContent: 'center',
                       fontWeight: 800,
                       fontSize: '1rem',
-                      boxShadow: `0 4px 14px ${item.color}55`,
-                      border: item.type === 'coin' ? '2px dashed rgba(255,255,255,0.6)' : 'none'
+                      boxShadow: `0 4px 14px ${item.color}55`
                     }}
                   >
-                    {item.type === 'note' ? <Banknote size={22} strokeWidth={2.4} /> : <Coins size={22} strokeWidth={2.4} />}
+                    <Banknote size={22} strokeWidth={2.4} />
                   </div>
                   <div>
                     <div style={{ fontSize: '1.2rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.01em' }}>
                       {item.name}
                     </div>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600 }}>
-                      Face Value: ₹{item.value} {item.type === 'note' ? 'Banknote' : 'Metallic Coin'}
+                      Face Value: ₹{item.value} Banknote
                     </div>
                   </div>
                 </div>
@@ -910,48 +850,6 @@ export default function CountingDashboard({ onOpenScanner }) {
           </div>
         </div>
 
-        {/* Coins Subtotal */}
-        <div
-          className="designer-card"
-          style={{
-            padding: '24px 28px',
-            background: 'var(--gold-card-bg)',
-            border: '1.5px solid var(--gold-card-border)'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', marginBottom: '12px' }}>
-            <div
-              style={{
-                width: '42px',
-                height: '42px',
-                borderRadius: '12px',
-                background: 'var(--gold-primary)',
-                color: 'var(--gold-btn-text)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                boxShadow: '0 4px 14px rgba(245, 158, 11, 0.4)'
-              }}
-            >
-              <Coins size={22} strokeWidth={2.4} />
-            </div>
-            <div>
-              <div style={{ fontSize: '0.86rem', fontWeight: 800, color: 'var(--text-gold)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                Coins Subtotal
-              </div>
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                ₹20, ₹10, ₹5, ₹2 & ₹1 metallic coins
-              </div>
-            </div>
-          </div>
-          <div style={{ fontSize: '1.85rem', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
-            ₹{totals[activePeriod === 'all' ? 'daily' : activePeriod].coinsAmount.toLocaleString('en-IN')}
-          </div>
-          <div style={{ fontSize: '0.82rem', color: 'var(--text-gold)', fontWeight: 700, marginTop: '5px' }}>
-            Count: {totals[activePeriod === 'all' ? 'daily' : activePeriod].coinsCount.toLocaleString('en-IN')} coins ({activePeriod.toUpperCase()})
-          </div>
-        </div>
-
         {/* Consolidated Grand Total */}
         <div
           className="designer-card"
@@ -989,7 +887,7 @@ export default function CountingDashboard({ onOpenScanner }) {
             ₹{totals[activePeriod === 'all' ? 'daily' : activePeriod].totalAmount.toLocaleString('en-IN')}
           </div>
           <div style={{ fontSize: '0.84rem', color: 'var(--text-gold)', fontWeight: 700, marginTop: '5px' }}>
-            Total <strong>{totals[activePeriod === 'all' ? 'daily' : activePeriod].totalCount.toLocaleString('en-IN')}</strong> pieces (Notes + Coins)
+            Total <strong>{totals[activePeriod === 'all' ? 'daily' : activePeriod].totalCount.toLocaleString('en-IN')}</strong> banknotes
           </div>
         </div>
       </div>

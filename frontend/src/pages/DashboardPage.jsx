@@ -190,7 +190,7 @@ export default function DashboardPage({ stats, onSelectReceipt, onNavigateTab, o
                 Denomination-wise Breakdown
               </h3>
               <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                Physical Currency Note & Coin Distribution
+                Physical Banknote Distribution
               </span>
             </div>
             <button

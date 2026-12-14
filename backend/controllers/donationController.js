@@ -322,7 +322,7 @@ let cachedDenominations = [];
 
 async function getCashDenominations(req, res) {
   try {
-    const [rows] = await pool.query('SELECT * FROM cash_denominations ORDER BY type DESC, value DESC');
+    const [rows] = await pool.query('SELECT * FROM cash_denominations WHERE type = "note" ORDER BY value DESC');
     if (Array.isArray(rows) && rows.length > 0) {
       cachedDenominations = rows;
     }
@@ -364,7 +364,7 @@ async function updateCashDenominations(req, res) {
         );
       }
     }
-    const [rows] = await pool.query('SELECT * FROM cash_denominations ORDER BY type DESC, value DESC');
+    const [rows] = await pool.query('SELECT * FROM cash_denominations WHERE type = "note" ORDER BY value DESC');
     if (Array.isArray(rows) && rows.length > 0) {
       cachedDenominations = rows;
     }

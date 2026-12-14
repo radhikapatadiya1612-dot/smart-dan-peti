@@ -4,7 +4,7 @@ const path = require('path');
 const QRCode = require('qrcode');
 const { pool } = require('../config/db');
 
-const VALID_DENOMINATIONS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+const VALID_DENOMINATIONS = [10, 20, 50, 100, 200, 500];
 const DENOM_ID_MAP = {
   500: 'n500',
   200: 'n200',
@@ -13,23 +13,13 @@ const DENOM_ID_MAP = {
   20: 'n20',
   10: 'n10'
 };
-const COIN_ID_MAP = {
-  20: 'c20',
-  10: 'c10',
-  5: 'c5',
-  2: 'c2',
-  1: 'c1'
-};
 const DENOM_COLOR_MAP = {
   500: '#3b82f6',
   200: '#f59e0b',
   100: '#a855f7',
   50: '#10b981',
   20: '#ec4899',
-  10: '#06b6d4',
-  5: '#38bdf8',
-  2: '#94a3b8',
-  1: '#cbd5e1'
+  10: '#06b6d4'
 };
 
 // In-memory sliding window for debounce & replay guard
@@ -278,17 +268,16 @@ async function handleCameraScan(req, res) {
     if (!VALID_DENOMINATIONS.includes(denom)) {
       return res.status(400).json({
         success: false,
-        message: `Invalid currency denomination ₹${denomination}. Allowed values are ₹1, ₹2, ₹5, ₹10, ₹20, ₹50, ₹100, ₹200, ₹500.`
+        message: `Invalid banknote denomination ₹${denomination}. Allowed values are ₹10, ₹20, ₹50, ₹100, ₹200, ₹500.`
       });
     }
 
-    const isCoin = currency_type === 'coin' || [1, 2, 5].includes(denom);
-    const denomType = isCoin && COIN_ID_MAP[denom] ? 'coin' : 'note';
+    const denomType = 'note';
     const conf = Math.max(0, Math.min(1, parseFloat(confidence) || 0.90));
     const boxId = parseInt(box_id, 10) || 1;
     const causeId = parseInt(cause_id, 10) || 1;
-    const denomId = denomType === 'coin' ? COIN_ID_MAP[denom] : DENOM_ID_MAP[denom];
-    const denomLabel = `₹${denom} ${denomType === 'coin' ? 'Coin' : 'Note'}`;
+    const denomId = DENOM_ID_MAP[denom];
+    const denomLabel = `₹${denom} Note`;
     const denomColor = DENOM_COLOR_MAP[denom] || '#3b82f6';
 
     // 1. Debounce and Duplicate check

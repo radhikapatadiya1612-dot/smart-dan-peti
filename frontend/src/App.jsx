@@ -9,7 +9,7 @@ import {
   Landmark,
   LogOut,
   ShieldCheck,
-  Coins,
+  Banknote,
   CreditCard,
   UserPlus,
   Sparkles,
@@ -137,7 +137,7 @@ function MainApp() {
               boxShadow: activeTab === 'counting' ? '0 4px 14px rgba(245, 158, 11, 0.3)' : 'none'
             }}
           >
-            <Coins size={17} />
+            <Banknote size={17} />
             <span>Cash & Denomination Counting</span>
           </button>
 

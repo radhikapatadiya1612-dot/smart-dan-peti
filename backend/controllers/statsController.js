@@ -60,19 +60,6 @@ async function getDashboardStats(req, res) {
         total: parseFloat(r.total || 0),
         color: r.color
       }));
-
-      const [coinSummary] = await pool.query(
-        'SELECT SUM(daily) as coin_count, SUM(daily * value) as coin_total FROM cash_denominations WHERE type = "coin"'
-      );
-      if (coinSummary.length > 0 && coinSummary[0].coin_count > 0) {
-        denominationBreakdown.push({
-          denomination: 'Coins',
-          noteValue: 5,
-          count: parseInt(coinSummary[0].coin_count || 0, 10),
-          total: parseFloat(coinSummary[0].coin_total || 0),
-          color: '#14b8a6'
-        });
-      }
     } catch (denomErr) {
       console.warn('Could not query cash_denominations for breakdown:', denomErr.message);
     }
