@@ -88,7 +88,7 @@ export default function CountingDashboard({ onOpenScanner }) {
       } finally {
         inFlight = false;
       }
-    }, 3000);
+    }, 1200);
 
     return () => clearInterval(pollInterval);
   }, []);

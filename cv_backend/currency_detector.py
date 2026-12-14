@@ -533,7 +533,7 @@ class IndianCurrencyDetector:
             denom = raw_denoms[idx_val]
 
             area_ratio = float(bw * bh) / full_area
-            if area_ratio < 0.030 or bw < 26 or bh < 18:
+            if area_ratio < 0.015 or bw < 22 or bh < 14:
                 continue
 
             ix1 = max(rx1, bx)
@@ -747,10 +747,10 @@ class IndianCurrencyDetector:
 
     def _confirm_or_sift_yolo_det(self, frame_bgr, det: _YoloDet) -> tuple[int | None, float, str | None]:
         """
-        Accepts ONNX YOLO directly (>=0.45).
-        If YOLO is borderline (0.36..0.44), verifies with SIFT reference matching before accepting.
+        Accepts ONNX YOLO directly (>=0.42).
+        If YOLO is borderline (0.34..0.41), verifies with SIFT reference matching before accepting.
         """
-        if det.conf >= 0.45:
+        if det.conf >= 0.42:
             return det.denom, det.conf, "ONNX_YOLO"
 
         orig_h, orig_w = frame_bgr.shape[:2]
@@ -801,12 +801,12 @@ class IndianCurrencyDetector:
             fg_pct = round(float(np.mean(fg_mask > 0)) * 100.0, 1)
             edge_pct = round(float(np.mean(edges > 0)) * 100.0, 1)
 
-            # 1. Run ONNX YOLO detection (<45ms)
-            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.36, roi_rect=roi_rect)
+            # 1. Run ONNX YOLO detection (<50ms)
+            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.34, roi_rect=roi_rect)
             valid_dets: list[_YoloDet] = []
             for det in raw_dets:
-                if state["belt_baseline"] is not None:
-                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.08:
+                if state["belt_baseline"] is not None and det.conf < 0.42:
+                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.05:
                         continue
                 d_val, d_conf, d_src = self._confirm_or_sift_yolo_det(frame_bgr, det)
                 if d_val is not None and d_src is not None:
@@ -880,7 +880,7 @@ class IndianCurrencyDetector:
                         top_d = max(trk.votes, key=lambda k: len(trk.votes[k]))
                         c_list = trk.votes[top_d]
                         avg_c = sum(c_list) / len(c_list)
-                        if len(c_list) >= 2 and avg_c >= 0.47 and max(c_list) >= 0.50:
+                        if len(c_list) >= 2 and avg_c >= 0.44 and max(c_list) >= 0.46:
                             trk.confirmed_denom = top_d
                             trk.confirmed_conf = round(avg_c, 3)
 
@@ -950,10 +950,6 @@ class IndianCurrencyDetector:
                     new_deposit is None
                     and not trk.counted
                     and trk.confirmed_denom is not None
-                    and (
-                        exited_view
-                        or (crossed_exit_band and trk.exit_streak >= 2)
-                    )
                 )
 
                 if should_credit and trk.confirmed_denom is not None:
@@ -973,7 +969,7 @@ class IndianCurrencyDetector:
                         "scan_token": f"CV_{int(time.time() * 1000)}_{trk.id}_{denom}",
                     }
 
-                max_miss = 8 if (not trk.counted and fg_in_last >= 0.20) else (3 if not trk.counted else 4)
+                max_miss = 3 if trk.counted else (6 if fg_in_last >= 0.20 else 3)
                 if trk.missed < max_miss:
                     surviving_tracks.append(trk)
 

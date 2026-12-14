@@ -26,6 +26,16 @@ const DENOM_COLOR_MAP = {
 const recentScanCache = new Map();
 const DEBOUNCE_WINDOW_MS = 450; // Short hardware-level floor; conveyor exit gate assigns unique scan_token per physical note
 
+// Lightweight TTL cache for static lookup tables to avoid remote MySQL round trips per note
+const lookupCache = {
+  threshold: 0.85,
+  thresholdExpires: 0,
+  boxIds: new Set(),
+  boxExpires: 0,
+  causeIds: new Set(),
+  causeExpires: 0
+};
+
 async function getPendingDetections(req, res) {
   try {
     const status = req.query.status || 'PENDING';
@@ -317,15 +327,19 @@ async function handleCameraScan(req, res) {
       }
     }
 
-    // 2. Fetch system settings for auto-approve threshold
-    let autoApproveThreshold = 0.85; // default
-    try {
-      const [settingsRows] = await pool.query('SELECT auto_approve_threshold FROM app_settings WHERE id = 1');
-      if (settingsRows.length > 0 && settingsRows[0].auto_approve_threshold) {
-        autoApproveThreshold = parseFloat(settingsRows[0].auto_approve_threshold);
+    // 2. Fetch system settings for auto-approve threshold (with 30s TTL cache)
+    let autoApproveThreshold = lookupCache.threshold;
+    if (Date.now() > lookupCache.thresholdExpires) {
+      try {
+        const [settingsRows] = await pool.query('SELECT auto_approve_threshold FROM app_settings WHERE id = 1');
+        if (settingsRows.length > 0 && settingsRows[0].auto_approve_threshold) {
+          autoApproveThreshold = parseFloat(settingsRows[0].auto_approve_threshold);
+          lookupCache.threshold = autoApproveThreshold;
+        }
+        lookupCache.thresholdExpires = Date.now() + 30000;
+      } catch (e) {
+        // fallback to cached/default 0.85
       }
-    } catch (e) {
-      // fallback to 0.85 if table not populated
     }
 
     const isAutoApproved = conf >= autoApproveThreshold;
@@ -336,115 +350,106 @@ async function handleCameraScan(req, res) {
     connection = await pool.getConnection();
     await connection.beginTransaction();
 
-    // Verify or auto-resolve box_id to ensure foreign key safety
-    let actualBoxId = null;
-    const [boxCheck] = await connection.query('SELECT id FROM smart_boxes WHERE id = ?', [boxId]);
-    if (boxCheck.length > 0) {
-      actualBoxId = boxCheck[0].id;
-    } else {
-      const [anyBox] = await connection.query('SELECT id FROM smart_boxes LIMIT 1');
-      if (anyBox.length > 0) {
-        actualBoxId = anyBox[0].id;
+    // Verify or auto-resolve box_id & cause_id (cached for 60s to skip remote round trips)
+    let actualBoxId = lookupCache.boxIds.has(boxId) && Date.now() < lookupCache.boxExpires ? boxId : null;
+    if (!actualBoxId) {
+      const [boxCheck] = await connection.query('SELECT id FROM smart_boxes WHERE id = ?', [boxId]);
+      if (boxCheck.length > 0) {
+        actualBoxId = boxCheck[0].id;
       } else {
-        const [newBox] = await connection.query(
-          `INSERT INTO smart_boxes (id, box_uid, name, location, status, ip_address, battery_pct, current_cash_amount, fill_percentage, weight_kg, max_weight_kg)
-           VALUES (1, 'SDP-SANCTUM-01', 'Sanctum Sanctorum Dan Peti', 'Main Temple Sanctum', 'ONLINE', '192.168.1.101', 98, 0.00, 0, 0.00, 25.00)`
-        );
-        actualBoxId = newBox.insertId || 1;
+        const [anyBox] = await connection.query('SELECT id FROM smart_boxes LIMIT 1');
+        if (anyBox.length > 0) {
+          actualBoxId = anyBox[0].id;
+        } else {
+          const [newBox] = await connection.query(
+            `INSERT INTO smart_boxes (id, box_uid, name, location, status, ip_address, battery_pct, current_cash_amount, fill_percentage, weight_kg, max_weight_kg)
+             VALUES (1, 'SDP-SANCTUM-01', 'Sanctum Sanctorum Dan Peti', 'Main Temple Sanctum', 'ONLINE', '192.168.1.101', 98, 0.00, 0, 0.00, 25.00)`
+          );
+          actualBoxId = newBox.insertId || 1;
+        }
       }
+      lookupCache.boxIds.add(actualBoxId);
+      lookupCache.boxExpires = Date.now() + 60000;
     }
 
-    // Verify or auto-resolve cause_id to ensure foreign key safety
-    let actualCauseId = null;
-    const [causeCheck] = await connection.query('SELECT id FROM causes WHERE id = ?', [causeId]);
-    if (causeCheck.length > 0) {
-      actualCauseId = causeCheck[0].id;
-    } else {
-      const [anyCause] = await connection.query('SELECT id FROM causes LIMIT 1');
-      if (anyCause.length > 0) {
-        actualCauseId = anyCause[0].id;
+    let actualCauseId = lookupCache.causeIds.has(causeId) && Date.now() < lookupCache.causeExpires ? causeId : null;
+    if (!actualCauseId) {
+      const [causeCheck] = await connection.query('SELECT id FROM causes WHERE id = ?', [causeId]);
+      if (causeCheck.length > 0) {
+        actualCauseId = causeCheck[0].id;
       } else {
-        const [newCause] = await connection.query(
-          `INSERT INTO causes (id, name, code, tagline, description, target_amount, collected_amount, icon)
-           VALUES (1, 'Annadanam - Free Meals for Devotees', 'ANNADANAM', 'Daily community kitchen', 'Nutritious meals for devotees', 1000000.00, 0.00, 'Utensils')`
-        );
-        actualCauseId = newCause.insertId || 1;
+        const [anyCause] = await connection.query('SELECT id FROM causes LIMIT 1');
+        if (anyCause.length > 0) {
+          actualCauseId = anyCause[0].id;
+        } else {
+          const [newCause] = await connection.query(
+            `INSERT INTO causes (id, name, code, tagline, description, target_amount, collected_amount, icon)
+             VALUES (1, 'Annadanam - Free Meals for Devotees', 'ANNADANAM', 'Daily community kitchen', 'Nutritious meals for devotees', 1000000.00, 0.00, 'Utensils')`
+          );
+          actualCauseId = newCause.insertId || 1;
+        }
       }
+      lookupCache.causeIds.add(actualCauseId);
+      lookupCache.causeExpires = Date.now() + 60000;
     }
 
     if (isAutoApproved) {
-      // A. High-confidence detection: Instant auto-credit to ledger & box
-
-      // 1. Insert official donation record
-      await connection.query(
-        `INSERT INTO donations (
-          receipt_number, transaction_id, box_id, cause_id, donor_name,
-          amount, payment_method, payment_status, is_anonymous
-        ) VALUES (?, ?, ?, ?, 'Devotee (Mobile Optical Scan)', ?, 'CASH_BOX', 'COMPLETED', 1)`,
-        [receiptNumber, transactionId, actualBoxId, actualCauseId, denom]
-      );
-
-      // 2. Increment cash_denominations
-      await connection.query(
-        `INSERT INTO cash_denominations (id, name, value, type, color, daily, weekly, monthly, yearly)
-         VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1)
-         ON DUPLICATE KEY UPDATE 
-           daily = daily + 1,
-           weekly = weekly + 1,
-           monthly = monthly + 1,
-           yearly = yearly + 1`,
-        [denomId, denomLabel, denom, denomType, denomColor]
-      );
-
-      // 3. Update smart box balance & weight
-      const [boxRows] = await connection.query('SELECT * FROM smart_boxes WHERE id = ?', [actualBoxId]);
-      if (boxRows.length > 0) {
-        const box = boxRows[0];
-        const newCash = parseFloat(box.current_cash_amount) + denom;
-        const addedWeight = 0.0012; // ~1.2 grams per Indian banknote
-        const newWeight = Math.min(parseFloat(box.max_weight_kg), parseFloat(box.weight_kg) + addedWeight);
-        const newFill = Math.min(100, Math.round((newWeight / parseFloat(box.max_weight_kg)) * 100));
-
-        await connection.query(
+      // A. High-confidence detection: Parallelized instant auto-credit to ledger & box
+      const [, , , , [detResult]] = await Promise.all([
+        connection.query(
+          `INSERT INTO donations (
+            receipt_number, transaction_id, box_id, cause_id, donor_name,
+            amount, payment_method, payment_status, is_anonymous
+          ) VALUES (?, ?, ?, ?, 'Devotee (Mobile Optical Scan)', ?, 'CASH_BOX', 'COMPLETED', 1)`,
+          [receiptNumber, transactionId, actualBoxId, actualCauseId, denom]
+        ),
+        connection.query(
+          `INSERT INTO cash_denominations (id, name, value, type, color, daily, weekly, monthly, yearly)
+           VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1)
+           ON DUPLICATE KEY UPDATE 
+             daily = daily + 1,
+             weekly = weekly + 1,
+             monthly = monthly + 1,
+             yearly = yearly + 1`,
+          [denomId, denomLabel, denom, denomType, denomColor]
+        ),
+        connection.query(
           `UPDATE smart_boxes 
-           SET current_cash_amount = ?, weight_kg = ?, fill_percentage = ?, last_heartbeat = NOW()
+           SET current_cash_amount = current_cash_amount + ?,
+               weight_kg = ROUND(LEAST(max_weight_kg, weight_kg + 0.0012), 2),
+               fill_percentage = LEAST(100, ROUND((LEAST(max_weight_kg, weight_kg + 0.0012) / GREATEST(0.01, max_weight_kg)) * 100)),
+               last_heartbeat = NOW()
            WHERE id = ?`,
-          [newCash, newWeight.toFixed(2), newFill, actualBoxId]
-        );
-      }
-
-      // 4. Update cause fund
-      await connection.query(
-        'UPDATE causes SET collected_amount = collected_amount + ? WHERE id = ?',
-        [denom, actualCauseId]
-      );
-
-      // 5. Record approved pending_detections log for hardware audit trail
-      const [detResult] = await connection.query(
-        `INSERT INTO pending_detections (
-          box_id, detected_denomination, confidence_score, sensor_type,
-          mode, serial_number_snippet, status, cause_id, notes, reviewed_at
-        ) VALUES (?, ?, ?, 'MOBILE_CAMERA_AI', 'LIVE_HARDWARE', ?, 'APPROVED', ?, ?, NOW())`,
-        [
-          actualBoxId,
-          denom,
-          conf,
-          serialNumber,
-          actualCauseId,
-          notes || `Auto-approved: Optical scan matched ₹${denom} banknote (${Math.round(conf * 100)}% match). Captured via ${device_label}.`
-        ]
-      );
-
-      // 6. Record audit log
-      await connection.query(
-        `INSERT INTO audit_logs (user_name, action, entity_type, entity_id, details)
-         VALUES (?, 'CAMERA_NOTE_RECORDED', 'DONATION', ?, ?)`,
-        [
-          device_label,
-          receiptNumber,
-          `Mobile camera detected and credited ₹${denom} note into Box #${actualBoxId} (Confidence: ${Math.round(conf * 100)}%).`
-        ]
-      );
+          [denom, actualBoxId]
+        ),
+        connection.query(
+          'UPDATE causes SET collected_amount = collected_amount + ? WHERE id = ?',
+          [denom, actualCauseId]
+        ),
+        connection.query(
+          `INSERT INTO pending_detections (
+            box_id, detected_denomination, confidence_score, sensor_type,
+            mode, serial_number_snippet, status, cause_id, notes, reviewed_at
+          ) VALUES (?, ?, ?, 'MOBILE_CAMERA_AI', 'LIVE_HARDWARE', ?, 'APPROVED', ?, ?, NOW())`,
+          [
+            actualBoxId,
+            denom,
+            conf,
+            serialNumber,
+            actualCauseId,
+            notes || `Auto-approved: Optical scan matched ₹${denom} banknote (${Math.round(conf * 100)}% match). Captured via ${device_label}.`
+          ]
+        ),
+        connection.query(
+          `INSERT INTO audit_logs (user_name, action, entity_type, entity_id, details)
+           VALUES (?, 'CAMERA_NOTE_RECORDED', 'DONATION', ?, ?)`,
+          [
+            device_label,
+            receiptNumber,
+            `Mobile camera detected and credited ₹${denom} note into Box #${actualBoxId} (Confidence: ${Math.round(conf * 100)}%).`
+          ]
+        )
+      ]);
 
       await connection.commit();
 
