@@ -26,6 +26,33 @@ const DENOM_COLOR_MAP = {
 const recentScanCache = new Map();
 const DEBOUNCE_WINDOW_MS = 450; // Short hardware-level floor; conveyor exit gate assigns unique scan_token per physical note
 
+// Live SSE subscribers (CountingDashboard receives instant <50ms updates on mobile scan)
+const sseClients = new Set();
+
+function broadcastDetectionEvent(payload) {
+  const frame = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(frame);
+    } catch (e) {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function streamDetectionEvents(req, res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive'
+  });
+  res.write('event: ping\ndata: ok\n\n');
+  sseClients.add(res);
+  req.on('close', () => {
+    sseClients.delete(res);
+  });
+}
+
 // Lightweight TTL cache for static lookup tables to avoid remote MySQL round trips per note
 const lookupCache = {
   threshold: 0.85,
@@ -327,6 +354,18 @@ async function handleCameraScan(req, res) {
       }
     }
 
+    // Broadcast instantly to live dashboard UI before remote DB round trips finish
+    if (conf >= (lookupCache.threshold || 0.85)) {
+      broadcastDetectionEvent({
+        type: 'note_credited',
+        denomination: denom,
+        denomId,
+        amount: denom,
+        confidence: conf,
+        scan_token: scan_token || `${now}_${denom}`
+      });
+    }
+
     // 2. Fetch system settings for auto-approve threshold (with 30s TTL cache)
     let autoApproveThreshold = lookupCache.threshold;
     if (Date.now() > lookupCache.thresholdExpires) {
@@ -626,5 +665,6 @@ module.exports = {
   approveDetection,
   rejectDetection,
   handleCameraScan,
-  getScannerPairInfo
+  getScannerPairInfo,
+  streamDetectionEvents
 };

@@ -3,8 +3,6 @@ import { X, Heart, PlusCircle, CheckCircle2, QrCode } from 'lucide-react';
 import { api } from '../api/client';
 
 export default function RecordDonationModal({ isOpen, onClose, causes = [], devices = [], onDonationCreated, onSelectReceipt }) {
-  if (!isOpen) return null;
-
   const [amount, setAmount] = useState('500');
   const [causeId, setCauseId] = useState(causes[0]?.id || 1);
   const [boxId, setBoxId] = useState(devices[0]?.id || 1);
@@ -36,6 +34,8 @@ export default function RecordDonationModal({ isOpen, onClose, causes = [], devi
       }
     }
   }, [devices]);
+
+  if (!isOpen) return null;
 
   const quickAmounts = [100, 250, 500, 1100, 2100, 5100, 11000];
 

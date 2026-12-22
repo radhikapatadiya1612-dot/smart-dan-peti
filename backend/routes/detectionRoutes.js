@@ -4,6 +4,7 @@ const detectionController = require('../controllers/detectionController');
 const { verifyToken, requireRole } = require('../middleware/authMiddleware');
 
 router.get('/pending', detectionController.getPendingDetections);
+router.get('/events', detectionController.streamDetectionEvents);
 router.post('/simulate', detectionController.simulateDetection);
 router.post('/camera-scan', detectionController.handleCameraScan);
 router.get('/scanner-pair-info', detectionController.getScannerPairInfo);

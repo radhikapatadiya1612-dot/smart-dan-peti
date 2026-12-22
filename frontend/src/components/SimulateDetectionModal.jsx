@@ -3,8 +3,6 @@ import { X, ScanLine, AlertCircle, CheckCircle, Sparkles, Cpu } from 'lucide-rea
 import { api } from '../api/client';
 
 export default function SimulateDetectionModal({ isOpen, onClose, onDetectionCreated, devices = [], causes = [] }) {
-  if (!isOpen) return null;
-
   const [boxId, setBoxId] = useState(devices[0]?.id || 1);
   const [denomination, setDenomination] = useState(500);
   const [causeId, setCauseId] = useState(causes[0]?.id || 1);
@@ -13,6 +11,8 @@ export default function SimulateDetectionModal({ isOpen, onClose, onDetectionCre
   const [notes, setNotes] = useState('Simulated optical scan with UV watermark and magnetic thread verification.');
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState(null);
+
+  if (!isOpen) return null;
 
   const denomOptions = [
     { value: 500, label: '₹500 Note', color: '#3b82f6' },

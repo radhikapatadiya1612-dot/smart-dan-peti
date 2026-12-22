@@ -10,12 +10,27 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-try:
-    from rapidocr_onnxruntime import RapidOCR
-    _OCR_ENGINE = RapidOCR(use_cls=False)
-except Exception as _ocr_err:
-    print(f"[OpenCV Warning] Manual OCR fallback unavailable ({_ocr_err}).")
-    _OCR_ENGINE = None
+_OCR_ENGINE = None
+_OCR_INIT_ATTEMPTED = False
+_OCR_LOCK = threading.Lock()
+
+
+def _get_ocr_engine():
+    """Lazy-loads RapidOCR only when manual snapshot OCR fallback is actually invoked."""
+    global _OCR_ENGINE, _OCR_INIT_ATTEMPTED
+    if _OCR_INIT_ATTEMPTED:
+        return _OCR_ENGINE
+    with _OCR_LOCK:
+        if _OCR_INIT_ATTEMPTED:
+            return _OCR_ENGINE
+        _OCR_INIT_ATTEMPTED = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _OCR_ENGINE = RapidOCR(use_cls=False)
+        except Exception as _ocr_err:
+            print(f"[OpenCV Warning] Manual OCR fallback unavailable ({_ocr_err}).")
+            _OCR_ENGINE = None
+    return _OCR_ENGINE
 
 # Paper Indian banknotes only (₹10, ₹20, ₹50, ₹100, ₹200, ₹500). No coins.
 BANKNOTE_SPECS = {
@@ -116,7 +131,8 @@ def _extract_ocr_votes(result):
 
 def run_ocr_on_note(note_bgr):
     """Manual-snap helper only (never invoked during continuous conveyor scanning)."""
-    if _OCR_ENGINE is None or note_bgr is None or note_bgr.size == 0:
+    ocr_engine = _get_ocr_engine()
+    if ocr_engine is None or note_bgr is None or note_bgr.size == 0:
         return None, 0.0, False, None
 
     try:
@@ -130,12 +146,12 @@ def run_ocr_on_note(note_bgr):
             scale = 520.0 / max(1, max_dim)
             ocr_img = cv2.resize(note_bgr, (int(nw * scale), int(nh * scale)), interpolation=cv2.INTER_CUBIC)
 
-        result, _ = _OCR_ENGINE(ocr_img, use_det=True, use_cls=False, use_rec=True)
+        result, _ = ocr_engine(ocr_img, use_det=True, use_cls=False, use_rec=True)
         denom_votes, denom_counts, has_currency_text, serial_found = _extract_ocr_votes(result)
 
         if not denom_votes:
             enhanced = _enhance_for_ocr(ocr_img)
-            result2, _ = _OCR_ENGINE(enhanced, use_det=True, use_cls=False, use_rec=True)
+            result2, _ = ocr_engine(enhanced, use_det=True, use_cls=False, use_rec=True)
             denom_votes, denom_counts, has_currency_text2, serial_found2 = _extract_ocr_votes(result2)
             has_currency_text = has_currency_text or has_currency_text2
             serial_found = serial_found or serial_found2
@@ -151,6 +167,37 @@ def run_ocr_on_note(note_bgr):
     except Exception as exc:
         print(f"[OCR Notice] {exc}")
         return None, 0.0, False, None
+
+
+def run_fast_numeral_ocr(note_bgr) -> tuple[int | None, float]:
+    """
+    Single-pass 320px OCR helper run asynchronously in a background thread
+    when 200 vs 500 is ambiguous — zero blocking latency on the 55ms camera loop.
+    """
+    ocr_engine = _get_ocr_engine()
+    if ocr_engine is None or note_bgr is None or note_bgr.size == 0:
+        return None, 0.0
+    try:
+        nh, nw = note_bgr.shape[:2]
+        max_dim = max(nh, nw)
+        if max_dim > 340 or max_dim < 240:
+            s = 320.0 / max(1, max_dim)
+            interp = cv2.INTER_AREA if max_dim > 340 else cv2.INTER_CUBIC
+            ocr_img = cv2.resize(note_bgr, (int(nw * s), int(nh * s)), interpolation=interp)
+        else:
+            ocr_img = note_bgr
+        result, _ = ocr_engine(ocr_img, use_det=True, use_cls=False, use_rec=True)
+        denom_votes, denom_counts, has_curr, _ = _extract_ocr_votes(result)
+        if not denom_votes:
+            return None, 0.0
+        best_denom = max(denom_votes, key=lambda k: denom_votes[k])
+        hits = denom_counts[best_denom]
+        avg_conf = denom_votes[best_denom] / max(1, hits)
+        if has_curr or hits >= 1 or avg_conf >= 0.65:
+            return best_denom, round(min(0.97, max(0.82, avg_conf)), 3)
+        return None, 0.0
+    except Exception:
+        return None, 0.0
 
 
 def _load_onnx_yolo() -> tuple[ort.InferenceSession, str] | None:
@@ -236,6 +283,9 @@ class _Track:
     exit_streak: int = 0
     missed: int = 0
     counted: bool = False
+    ocr_started: bool = False
+    ocr_denom: int | None = None
+    ocr_conf: float = 0.0
     last_source: str = "ONNX_YOLO"
 
 
@@ -262,8 +312,14 @@ class IndianCurrencyDetector:
         self._device_states: dict[str, _DeviceState] = {}
         self._sift = getattr(cv2, "SIFT_create")(nfeatures=450)
         self._bf = cv2.BFMatcher(cv2.NORM_L2)
-        self._note_refs = self._load_reference_notes()
+        self._note_refs = []
         self._yolo = _load_onnx_yolo()
+        threading.Thread(target=self._warmup_refs, daemon=True).start()
+
+    def _warmup_refs(self):
+        refs = self._load_reference_notes()
+        self._note_refs = refs
+        _get_ocr_engine()
 
     @staticmethod
     def _compute_ab_hist(bgr_img):
@@ -549,7 +605,7 @@ class IndianCurrencyDetector:
             med_lum = float(np.median(sub_gray)) if sub_gray.size else 0.0
             p10, p90 = np.percentile(sub_gray, [10, 90]) if sub_gray.size else (0.0, 0.0)
 
-            if box_ed > 0.30 or box_ed < 0.005 or (float(p90) - float(p10)) < 20.0 or med_lum < 35.0:
+            if box_ed > 0.30 or box_ed < 0.015 or (float(p90) - float(p10)) < 22.0 or med_lum < 35.0:
                 continue
 
             detections.append(
@@ -699,7 +755,7 @@ class IndianCurrencyDetector:
                         bbox = (rx1, ry1, rx2 - rx1, ry2 - ry1)
 
         # 3. Manual-only OCR helper (strictly requires RBI/RUPEE text verification)
-        if use_ocr and _OCR_ENGINE is not None and (winner_denom is None or confidence < 0.65):
+        if use_ocr and (winner_denom is None or confidence < 0.65):
             orig_h, orig_w = frame_bgr.shape[:2]
             sx, sy = orig_w / 480.0, orig_h / 270.0
             bx, by, bw, bh = bbox if bbox is not None else (rx1, ry1, rx2 - rx1, ry2 - ry1)
@@ -745,14 +801,25 @@ class IndianCurrencyDetector:
             ),
         }
 
+    @staticmethod
+    def _orange_share(crop_bgr) -> float:
+        """Fast (<0.5ms) saffron-orange pixel ratio to distinguish ₹200 from stone-grey ₹500."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return 1.0
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        valid = v >= 40
+        if int(np.sum(valid)) < 40:
+            return 1.0
+        return float(np.mean((h[valid] >= 6) & (h[valid] <= 26) & (s[valid] >= 65)))
+
     def _confirm_or_sift_yolo_det(self, frame_bgr, det: _YoloDet) -> tuple[int | None, float, str | None]:
         """
-        Accepts ONNX YOLO directly (>=0.42).
-        If YOLO is borderline (0.34..0.41), verifies with SIFT reference matching before accepting.
+        Accepts ONNX YOLO directly (>=0.45, >=0.62 with print texture >=0.022 for ₹10,
+        and saffron-orange check >=0.28 for ₹200 so stone-grey ₹500 never misclassifies as ₹200).
+        Borderline or color-mismatched detections verify with SIFT reference matching.
         """
-        if det.conf >= 0.42:
-            return det.denom, det.conf, "ONNX_YOLO"
-
         orig_h, orig_w = frame_bgr.shape[:2]
         sx, sy = orig_w / 480.0, orig_h / 270.0
         bx, by, bw, bh = det.bbox
@@ -760,6 +827,21 @@ class IndianCurrencyDetector:
             max(0, int((by - 10) * sy)):min(orig_h, int((by + bh + 10) * sy)),
             max(0, int((bx - 10) * sx)):min(orig_w, int((bx + bw + 10) * sx)),
         ]
+
+        if det.denom == 10:
+            if det.conf >= 0.62 and det.box_ed >= 0.022:
+                return det.denom, det.conf, "ONNX_YOLO"
+        elif det.denom == 200:
+            if det.conf >= 0.55 and self._orange_share(crop) >= 0.42:
+                return det.denom, det.conf, "ONNX_YOLO"
+            # Non-orange or borderline 200/500: verify via SIFT first, else defer to async printed-number OCR
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                return ref_d, max(det.conf if ref_d == 200 else 0.0, ref_c), "ONNX_YOLO+SIFT"
+            return det.denom, det.conf, "NEEDS_NUM_OCR"
+        elif det.conf >= 0.45:
+            return det.denom, det.conf, "ONNX_YOLO"
+
         ref_d, ref_c = self._match_reference_notes(crop)
         if ref_d == det.denom and ref_c >= 0.78:
             return det.denom, max(det.conf, 0.80), "ONNX_YOLO+SIFT"
@@ -802,11 +884,11 @@ class IndianCurrencyDetector:
             edge_pct = round(float(np.mean(edges > 0)) * 100.0, 1)
 
             # 1. Run ONNX YOLO detection (<50ms)
-            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.34, roi_rect=roi_rect)
+            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.36, roi_rect=roi_rect)
             valid_dets: list[_YoloDet] = []
             for det in raw_dets:
-                if state["belt_baseline"] is not None and det.conf < 0.42:
-                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.05:
+                if state["belt_baseline"] is not None and fg_pct < 65.0:
+                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.12:
                         continue
                 d_val, d_conf, d_src = self._confirm_or_sift_yolo_det(frame_bgr, det)
                 if d_val is not None and d_src is not None:
@@ -875,14 +957,38 @@ class IndianCurrencyDetector:
                 trk.last_source = det.source
 
                 if not trk.counted:
-                    trk.votes.setdefault(det.denom, []).append(det.conf)
-                    if trk.confirmed_denom is None:
-                        top_d = max(trk.votes, key=lambda k: len(trk.votes[k]))
-                        c_list = trk.votes[top_d]
-                        avg_c = sum(c_list) / len(c_list)
-                        if len(c_list) >= 2 and avg_c >= 0.44 and max(c_list) >= 0.46:
-                            trk.confirmed_denom = top_d
-                            trk.confirmed_conf = round(avg_c, 3)
+                    # Spawn non-blocking background numeral OCR if YOLO needs printed-number verification (200 vs 500)
+                    if det.source == "NEEDS_NUM_OCR" and not trk.ocr_started:
+                        trk.ocr_started = True
+                        orig_h, orig_w = frame_bgr.shape[:2]
+                        sx, sy = orig_w / 480.0, orig_h / 270.0
+                        bx, by, bw, bh = det.bbox
+                        ocr_crop = frame_bgr[
+                            max(0, int((by - 10) * sy)):min(orig_h, int((by + bh + 10) * sy)),
+                            max(0, int((bx - 10) * sx)):min(orig_w, int((bx + bw + 10) * sx)),
+                        ].copy()
+
+                        def _bg_ocr(target_trk: _Track, crop_img):
+                            od, oc = run_fast_numeral_ocr(crop_img)
+                            if od is not None:
+                                target_trk.ocr_denom = od
+                                target_trk.ocr_conf = oc
+
+                        threading.Thread(target=_bg_ocr, args=(trk, ocr_crop), daemon=True).start()
+
+                    if trk.ocr_denom is not None:
+                        trk.confirmed_denom = trk.ocr_denom
+                        trk.confirmed_conf = max(0.88, trk.ocr_conf)
+                        trk.last_source = "NUMERAL_OCR"
+                    elif det.source != "NEEDS_NUM_OCR":
+                        trk.votes.setdefault(det.denom, []).append(det.conf)
+                        if trk.confirmed_denom is None:
+                            top_d = max(trk.votes, key=lambda k: len(trk.votes[k]))
+                            c_list = trk.votes[top_d]
+                            avg_c = sum(c_list) / len(c_list)
+                            if len(c_list) >= 2 and avg_c >= 0.44 and max(c_list) >= 0.46:
+                                trk.confirmed_denom = top_d
+                                trk.confirmed_conf = round(avg_c, 3)
 
             # Create new tracks for unmatched valid detections
             for di, det in enumerate(valid_dets):

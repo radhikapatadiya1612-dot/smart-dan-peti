@@ -3,15 +3,15 @@ import { X, Key, ShieldCheck, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { api } from '../api/client';
 
 export default function DualAuthEmptyModal({ isOpen, onClose, box, users = [], onEmptied }) {
-  if (!isOpen || !box) return null;
-
   const [user1Id, setUser1Id] = useState(users[0]?.id || 1);
   const [user2Id, setUser2Id] = useState(users[1]?.id || 2);
-  const [sealBagNumber, setSealBagNumber] = useState(`SEAL-BAG-${Math.floor(100000 + Math.random() * 900000)}`);
+  const [sealBagNumber, setSealBagNumber] = useState(() => `SEAL-BAG-${Math.floor(100000 + Math.random() * 900000)}`);
   const [notes, setNotes] = useState('Standard scheduled weekend dual-key cash clearance.');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+
+  if (!isOpen || !box) return null;
 
   const handleEmpty = async (e) => {
     e.preventDefault();

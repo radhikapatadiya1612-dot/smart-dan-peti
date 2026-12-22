@@ -47,8 +47,43 @@ export default function CountingDashboard({ onOpenScanner }) {
   const [isDbSynced, setIsDbSynced] = useState(false);
   const prevTotalAmountRef = useRef(null);
 
-  // Background Live Synchronization: Poll every 3 seconds without overlapping in-flight requests
+  // Instant Live Push via Server-Sent Events (<50ms from mobile scan) + 2s MySQL reconciliation poll
   useEffect(() => {
+    const seenTokens = new Set();
+    let evtSource = null;
+    try {
+      evtSource = new EventSource('/api/detections/events');
+      evtSource.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg?.type === 'note_credited' && msg.denomId) {
+            if (msg.scan_token && seenTokens.has(msg.scan_token)) return;
+            if (msg.scan_token) seenTokens.add(msg.scan_token);
+
+            setDenominations((prev) =>
+              prev.map((item) => {
+                if (item.id !== msg.denomId) return item;
+                return {
+                  ...item,
+                  daily: (Number(item.daily) || 0) + 1,
+                  weekly: (Number(item.weekly) || 0) + 1,
+                  monthly: (Number(item.monthly) || 0) + 1,
+                  yearly: (Number(item.yearly) || 0) + 1
+                };
+              })
+            );
+            if (prevTotalAmountRef.current !== null) {
+              prevTotalAmountRef.current += Number(msg.amount || msg.denomination || 0);
+            }
+            notify.success(`+₹${msg.denomination} banknote deposited via Mobile Camera Scanner!`, 'Camera Hardware Credit');
+            try {
+              confetti({ particleCount: 40, spread: 65, origin: { y: 0.6 } });
+            } catch (err) {}
+          }
+        } catch (err) {}
+      };
+    } catch (err) {}
+
     let inFlight = false;
     const pollInterval = setInterval(async () => {
       if (inFlight) return;
@@ -73,7 +108,7 @@ export default function CountingDashboard({ onOpenScanner }) {
             return def;
           });
 
-          // Check if new notes arrived from hardware scanner
+          // Check if new notes arrived via another path (avoid duplicate toast if SSE already credited)
           if (prevTotalAmountRef.current !== null && currentDailyTotal > prevTotalAmountRef.current) {
             const diff = currentDailyTotal - prevTotalAmountRef.current;
             notify.success(`+₹${diff} banknote deposited via Mobile Camera Scanner!`, 'Camera Hardware Credit');
@@ -88,9 +123,12 @@ export default function CountingDashboard({ onOpenScanner }) {
       } finally {
         inFlight = false;
       }
-    }, 1200);
+    }, 2000);
 
-    return () => clearInterval(pollInterval);
+    return () => {
+      if (evtSource) evtSource.close();
+      clearInterval(pollInterval);
+    };
   }, []);
 
   // Sync strictly with MySQL Database on mount
