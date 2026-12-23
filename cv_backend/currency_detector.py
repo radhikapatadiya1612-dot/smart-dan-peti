@@ -814,6 +814,22 @@ class IndianCurrencyDetector:
             return 1.0
         return float(np.mean((h[valid] >= 6) & (h[valid] <= 26) & (s[valid] >= 65)))
 
+    @staticmethod
+    def _is_twenty_color(crop_bgr) -> bool:
+        """Fast (<0.5ms) lime/red HSV check so lavender ₹100 or grey ₹500 never misclassifies as ₹20."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        valid = v >= 40
+        if int(np.sum(valid)) < 40:
+            return True
+        hv, sv = h[valid], s[valid]
+        lime = float(np.mean((hv >= 24) & (hv <= 72) & (sv >= 42)))
+        red = float(np.mean(((hv <= 14) | (hv >= 165)) & (sv >= 45)))
+        return lime >= 0.25 or red >= 0.28
+
     def _confirm_or_sift_yolo_det(self, frame_bgr, det: _YoloDet) -> tuple[int | None, float, str | None]:
         """
         Accepts ONNX YOLO directly (>=0.45, >=0.62 with print texture >=0.022 for ₹10,
@@ -831,6 +847,13 @@ class IndianCurrencyDetector:
         if det.denom == 10:
             if det.conf >= 0.62 and det.box_ed >= 0.022:
                 return det.denom, det.conf, "ONNX_YOLO"
+        elif det.denom == 20:
+            if det.conf >= 0.45 and self._is_twenty_color(crop):
+                return det.denom, det.conf, "ONNX_YOLO"
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                return ref_d, max(det.conf if ref_d == 20 else 0.0, ref_c), "ONNX_YOLO+SIFT"
+            return None, 0.0, None
         elif det.denom == 200:
             if det.conf >= 0.55 and self._orange_share(crop) >= 0.42:
                 return det.denom, det.conf, "ONNX_YOLO"
@@ -934,6 +957,8 @@ class IndianCurrencyDetector:
             for ti, trk in enumerate(tracks):
                 tcx, tcy = trk.center
                 for di, det in enumerate(valid_dets):
+                    if trk.counted and trk.confirmed_denom is not None and det.denom != trk.confirmed_denom:
+                        continue
                     iou = _bbox_iou(trk.bbox, det.bbox)
                     dcx, dcy = det.center
                     dist = math.hypot(dcx - tcx, dcy - tcy)
@@ -996,6 +1021,8 @@ class IndianCurrencyDetector:
                     continue
                 dup_of_existing = False
                 for trk in tracks:
+                    if trk.counted and trk.confirmed_denom is not None and det.denom != trk.confirmed_denom:
+                        continue
                     if (
                         _bbox_ios(det.bbox, trk.bbox) >= 0.45
                         or _bbox_iou(trk.bbox, det.bbox) >= 0.25

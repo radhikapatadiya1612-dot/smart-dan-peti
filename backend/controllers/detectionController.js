@@ -619,20 +619,29 @@ async function getScannerPairInfo(req, res) {
       color: { dark: '#0f172a', light: '#ffffff' }
     });
 
-    let boxes = [];
-    try {
-      const [boxRows] = await pool.query('SELECT id, box_uid, name, location, status FROM smart_boxes ORDER BY id ASC');
-      boxes = boxRows;
-    } catch (e) {
-      boxes = [{ id: 1, box_uid: 'SDP-SANCTUM-01', name: 'Sanctum Sanctorum Dan Peti', location: 'Main Temple' }];
-    }
+    let boxes = lookupCache.boxesList || [{ id: 1, box_uid: 'SDP-SANCTUM-01', name: 'Sanctum Sanctorum Dan Peti', location: 'Main Temple' }];
+    let causes = lookupCache.causesList || [{ id: 1, name: 'Annadanam - Free Meals for Devotees', code: 'ANNADANAM' }];
 
-    let causes = [];
-    try {
-      const [causeRows] = await pool.query('SELECT id, name, code FROM causes WHERE is_active = 1 ORDER BY id ASC');
-      causes = causeRows;
-    } catch (e) {
-      causes = [{ id: 1, name: 'Annadanam - Free Meals for Devotees', code: 'ANNADANAM' }];
+    if (!lookupCache.pairMetaExpires || Date.now() > lookupCache.pairMetaExpires) {
+      try {
+        const dbRace = Promise.all([
+          pool.query('SELECT id, box_uid, name, location, status FROM smart_boxes ORDER BY id ASC'),
+          pool.query('SELECT id, name, code FROM causes WHERE is_active = 1 ORDER BY id ASC')
+        ]);
+        const timeoutRace = new Promise((_, reject) => setTimeout(() => reject(new Error('DB timeout')), 2000));
+        const [[boxRows], [causeRows]] = await Promise.race([dbRace, timeoutRace]);
+        if (Array.isArray(boxRows) && boxRows.length > 0) {
+          boxes = boxRows;
+          lookupCache.boxesList = boxRows;
+        }
+        if (Array.isArray(causeRows) && causeRows.length > 0) {
+          causes = causeRows;
+          lookupCache.causesList = causeRows;
+        }
+        lookupCache.pairMetaExpires = Date.now() + 60000;
+      } catch (e) {
+        // Use cached/default boxes & causes immediately if remote DB is slow/offline
+      }
     }
 
     return res.json({

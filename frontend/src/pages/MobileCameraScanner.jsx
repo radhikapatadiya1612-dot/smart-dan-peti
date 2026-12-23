@@ -312,6 +312,7 @@ export default function MobileCameraScanner({ onBackToDashboard }) {
       subtitle: 'Isse hatayein — next note ke liye belt clear karein',
       colorHex: spec.colorHex
     });
+    bannerTimerRef.current = setTimeout(() => setScanBanner(null), 2000);
     if (soundEnabledRef.current) playChime(true);
     if (hapticEnabledRef.current) triggerHaptic('success');
 
