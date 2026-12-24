@@ -3,10 +3,10 @@ const fs = require('fs');
 const path = require('path');
 require('../backend/node_modules/dotenv').config({ path: path.resolve(__dirname, '../backend/.env') });
 
-const dbUrl = process.env.DATABASE_URL || 'mysql://u_bw80H8:UK1QDf1bgd8e@sql.freedb.tech:3306/freedb_LHvtmlcX';
+const dbUrl = process.env.DATABASE_URL || 'mysql://u_Wl75mG:CcgGtOQKJCfm@sql.freedb.tech:3306/freedb_T8zrBxcy';
 const dbHost = process.env.DB_HOST || 'sql.freedb.tech';
-const dbUser = process.env.DB_USER || 'u_bw80H8';
-const dbPassword = process.env.DB_PASSWORD !== undefined ? process.env.DB_PASSWORD : 'UK1QDf1bgd8e';
+const dbUser = process.env.DB_USER || 'u_Wl75mG';
+const dbPassword = process.env.DB_PASSWORD !== undefined ? process.env.DB_PASSWORD : 'CcgGtOQKJCfm';
 const dbName = process.env.DB_NAME || 'freedb_T8zrBxcy';
 const dbPort = parseInt(process.env.DB_PORT || '3306', 10);
 const dbSsl = process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined;
