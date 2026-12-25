@@ -605,7 +605,7 @@ class IndianCurrencyDetector:
             med_lum = float(np.median(sub_gray)) if sub_gray.size else 0.0
             p10, p90 = np.percentile(sub_gray, [10, 90]) if sub_gray.size else (0.0, 0.0)
 
-            if box_ed > 0.30 or box_ed < 0.015 or (float(p90) - float(p10)) < 22.0 or med_lum < 35.0:
+            if box_ed > 0.30 or box_ed < 0.015 or (float(p90) - float(p10)) < 22.0 or med_lum < 48.0:
                 continue
 
             detections.append(
@@ -830,6 +830,54 @@ class IndianCurrencyDetector:
         red = float(np.mean(((hv <= 14) | (hv >= 165)) & (sv >= 45)))
         return lime >= 0.25 or red >= 0.28
 
+    @staticmethod
+    def _is_banknote_paper(crop_bgr) -> bool:
+        """Fast (<0.4ms) universal paper-brightness & ink-saturation check to reject black/glare belt patches."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        _, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.median(v)) < 72.0:
+            return False
+        if float(np.mean(v >= 90)) < 0.42:
+            return False
+        if float(np.mean((s >= 22) & (v >= 55))) < 0.15:
+            return False
+        return True
+
+    @staticmethod
+    def _is_ten_color(crop_bgr) -> bool:
+        """Fast (<0.5ms) chocolate-brown/ochre & paper-luminance check so a black belt never misclassifies as ₹10."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.median(v)) < 70.0:
+            return False
+        if float(np.mean(v >= 85)) < 0.45:
+            return False
+        warm = float(np.mean(((h <= 28) | (h >= 165)) & (s >= 22) & (v >= 55)))
+        return warm >= 0.25
+
+    @staticmethod
+    def _is_fifty_color(crop_bgr) -> bool:
+        """Fast (<0.5ms) cyan/paper-luminance check so a black belt or glare never misclassifies as ₹50."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.median(v)) < 70.0:
+            return False
+        bright = float(np.mean(v >= 85))
+        if bright < 0.45:
+            return False
+        cyan = float(np.mean((h >= 70) & (h <= 120) & (s >= 24) & (v >= 50)))
+        old_violet = float(np.mean(((h <= 18) | (h >= 125)) & (s >= 18) & (v >= 85)))
+        return cyan >= 0.14 or (old_violet >= 0.14 and bright >= 0.60)
+
     def _confirm_or_sift_yolo_det(self, frame_bgr, det: _YoloDet) -> tuple[int | None, float, str | None]:
         """
         Accepts ONNX YOLO directly (>=0.45, >=0.62 with print texture >=0.022 for ₹10,
@@ -844,25 +892,45 @@ class IndianCurrencyDetector:
             max(0, int((bx - 10) * sx)):min(orig_w, int((bx + bw + 10) * sx)),
         ]
 
+        # Reject dark/achromatic black-belt glare patches unless SIFT confirms a real banknote
+        if not self._is_banknote_paper(crop):
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d == det.denom and ref_c >= 0.78:
+                return det.denom, max(det.conf, 0.80), "ONNX_YOLO+SIFT"
+            return None, 0.0, None
+
         if det.denom == 10:
-            if det.conf >= 0.62 and det.box_ed >= 0.022:
+            if det.conf >= 0.62 and det.box_ed >= 0.022 and self._is_ten_color(crop):
                 return det.denom, det.conf, "ONNX_YOLO"
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                return ref_d, max(det.conf if ref_d == 10 else 0.0, ref_c), "ONNX_YOLO+SIFT"
+            return None, 0.0, None
         elif det.denom == 20:
-            if det.conf >= 0.45 and self._is_twenty_color(crop):
+            if det.conf >= 0.56 and det.box_ed >= 0.020 and self._is_twenty_color(crop):
                 return det.denom, det.conf, "ONNX_YOLO"
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
                 return ref_d, max(det.conf if ref_d == 20 else 0.0, ref_c), "ONNX_YOLO+SIFT"
             return None, 0.0, None
+        elif det.denom == 50:
+            if det.conf >= 0.58 and det.box_ed >= 0.020 and self._is_fifty_color(crop):
+                return det.denom, det.conf, "ONNX_YOLO"
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                return ref_d, max(det.conf if ref_d == 50 else 0.0, ref_c), "ONNX_YOLO+SIFT"
+            return None, 0.0, None
         elif det.denom == 200:
-            if det.conf >= 0.55 and self._orange_share(crop) >= 0.42:
+            if det.conf >= 0.56 and det.box_ed >= 0.020 and self._orange_share(crop) >= 0.42:
                 return det.denom, det.conf, "ONNX_YOLO"
             # Non-orange or borderline 200/500: verify via SIFT first, else defer to async printed-number OCR
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
                 return ref_d, max(det.conf if ref_d == 200 else 0.0, ref_c), "ONNX_YOLO+SIFT"
-            return det.denom, det.conf, "NEEDS_NUM_OCR"
-        elif det.conf >= 0.45:
+            if det.conf >= 0.52 and det.box_ed >= 0.020:
+                return det.denom, det.conf, "NEEDS_NUM_OCR"
+            return None, 0.0, None
+        elif det.conf >= 0.56 and det.box_ed >= 0.020:
             return det.denom, det.conf, "ONNX_YOLO"
 
         ref_d, ref_c = self._match_reference_notes(crop)
@@ -906,12 +974,15 @@ class IndianCurrencyDetector:
             fg_pct = round(float(np.mean(fg_mask > 0)) * 100.0, 1)
             edge_pct = round(float(np.mean(edges > 0)) * 100.0, 1)
 
-            # 1. Run ONNX YOLO detection (<50ms)
-            raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.36, roi_rect=roi_rect)
+            # 1. Skip YOLO when calibrated belt is genuinely empty (<3.5% foreground)
+            if state["belt_baseline"] is not None and fg_pct < 3.5:
+                raw_dets = []
+            else:
+                raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.38, roi_rect=roi_rect)
             valid_dets: list[_YoloDet] = []
             for det in raw_dets:
                 if state["belt_baseline"] is not None and fg_pct < 65.0:
-                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.12:
+                    if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.32:
                         continue
                 d_val, d_conf, d_src = self._confirm_or_sift_yolo_det(frame_bgr, det)
                 if d_val is not None and d_src is not None:
@@ -927,9 +998,9 @@ class IndianCurrencyDetector:
                     )
 
             # 2. Safe Empty-Belt Auto-Calibration ONLY when belt is genuinely empty & steady
-            # NEVER overwrite belt_baseline if any note or tracked object is present!
+            # NEVER overwrite belt_baseline if any valid note or tracked object is present!
             if state["belt_baseline"] is None:
-                if not raw_dets and not state["tracks"]:
+                if not valid_dets and not state["tracks"]:
                     prev_g = state["prev_empty_roi"]
                     steady = False
                     if prev_g is not None and prev_g.shape == roi_gray.shape:
