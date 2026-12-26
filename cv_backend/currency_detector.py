@@ -605,7 +605,7 @@ class IndianCurrencyDetector:
             med_lum = float(np.median(sub_gray)) if sub_gray.size else 0.0
             p10, p90 = np.percentile(sub_gray, [10, 90]) if sub_gray.size else (0.0, 0.0)
 
-            if box_ed > 0.30 or box_ed < 0.015 or (float(p90) - float(p10)) < 22.0 or med_lum < 48.0:
+            if box_ed > 0.30 or box_ed < 0.024 or (float(p90) - float(p10)) < 36.0 or med_lum < 58.0:
                 continue
 
             detections.append(
@@ -831,6 +831,35 @@ class IndianCurrencyDetector:
         return lime >= 0.25 or red >= 0.28
 
     @staticmethod
+    def _is_hundred_color(crop_bgr) -> bool:
+        """Fast (<0.5ms) purple-lavender check (H>=112) so cool-LED blue glare on a black belt never misclassifies as ₹100."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.median(v)) < 100.0:
+            return False
+        lav = float(np.mean((h >= 112) & (h <= 165) & (s >= 26) & (v >= 85)))
+        old_bg = float(np.mean((h >= 65) & (h <= 108) & (s >= 35) & (v >= 85)))
+        return lav >= 0.25 or old_bg >= 0.30
+
+    @staticmethod
+    def _is_five_hundred_color(crop_bgr) -> bool:
+        """Fast (<0.5ms) stone-grey check so lime ₹20, cyan ₹50, or orange ₹200 never misclassifies as ₹500."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return True
+        small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        if float(np.median(v)) < 90.0 or float(np.mean(v >= 100)) < 0.45:
+            return False
+        lime = float(np.mean((h >= 24) & (h <= 72) & (s >= 42) & (v >= 50)))
+        orange = float(np.mean((h >= 6) & (h <= 26) & (s >= 65) & (v >= 50)))
+        cyan = float(np.mean((h >= 75) & (h <= 115) & (s >= 35) & (v >= 55)))
+        return lime < 0.20 and orange < 0.25 and cyan < 0.22
+
+    @staticmethod
     def _is_banknote_paper(crop_bgr) -> bool:
         """Fast (<0.4ms) universal paper-brightness & ink-saturation check to reject black/glare belt patches."""
         if crop_bgr is None or crop_bgr.size == 0:
@@ -838,11 +867,11 @@ class IndianCurrencyDetector:
         small = cv2.resize(crop_bgr, (96, 48), interpolation=cv2.INTER_AREA)
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         _, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-        if float(np.median(v)) < 72.0:
+        if float(np.median(v)) < 88.0:
             return False
-        if float(np.mean(v >= 90)) < 0.42:
+        if float(np.mean(v >= 100)) < 0.45:
             return False
-        if float(np.mean((s >= 22) & (v >= 55))) < 0.15:
+        if float(np.mean((s >= 25) & (v >= 65))) < 0.20:
             return False
         return True
 
@@ -900,34 +929,51 @@ class IndianCurrencyDetector:
             return None, 0.0, None
 
         if det.denom == 10:
-            if det.conf >= 0.62 and det.box_ed >= 0.022 and self._is_ten_color(crop):
+            if det.conf >= 0.64 and det.box_ed >= 0.042 and self._is_ten_color(crop):
                 return det.denom, det.conf, "ONNX_YOLO"
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
                 return ref_d, max(det.conf if ref_d == 10 else 0.0, ref_c), "ONNX_YOLO+SIFT"
             return None, 0.0, None
         elif det.denom == 20:
-            if det.conf >= 0.56 and det.box_ed >= 0.020 and self._is_twenty_color(crop):
+            if det.conf >= 0.64 and det.box_ed >= 0.042 and self._is_twenty_color(crop):
                 return det.denom, det.conf, "ONNX_YOLO"
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
                 return ref_d, max(det.conf if ref_d == 20 else 0.0, ref_c), "ONNX_YOLO+SIFT"
             return None, 0.0, None
         elif det.denom == 50:
-            if det.conf >= 0.58 and det.box_ed >= 0.020 and self._is_fifty_color(crop):
+            if det.conf >= 0.64 and det.box_ed >= 0.042 and self._is_fifty_color(crop):
                 return det.denom, det.conf, "ONNX_YOLO"
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
                 return ref_d, max(det.conf if ref_d == 50 else 0.0, ref_c), "ONNX_YOLO+SIFT"
             return None, 0.0, None
+        elif det.denom == 100:
+            if (
+                ((det.conf >= 0.74 and det.box_ed >= 0.042) or (det.conf >= 0.60 and det.box_ed >= 0.060))
+                and self._is_hundred_color(crop)
+            ):
+                return det.denom, det.conf, "ONNX_YOLO"
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                return ref_d, max(det.conf if ref_d == 100 else 0.0, ref_c), "ONNX_YOLO+SIFT"
+            return None, 0.0, None
+        elif det.denom == 500:
+            if det.conf >= 0.64 and det.box_ed >= 0.042 and self._is_five_hundred_color(crop):
+                return det.denom, det.conf, "ONNX_YOLO"
+            ref_d, ref_c = self._match_reference_notes(crop)
+            if ref_d is not None and ref_c >= 0.78:
+                return ref_d, max(det.conf if ref_d == 500 else 0.0, ref_c), "ONNX_YOLO+SIFT"
+            return None, 0.0, None
         elif det.denom == 200:
-            if det.conf >= 0.56 and det.box_ed >= 0.020 and self._orange_share(crop) >= 0.42:
+            if det.conf >= 0.64 and det.box_ed >= 0.042 and self._orange_share(crop) >= 0.42:
                 return det.denom, det.conf, "ONNX_YOLO"
             # Non-orange or borderline 200/500: verify via SIFT first, else defer to async printed-number OCR
             ref_d, ref_c = self._match_reference_notes(crop)
             if ref_d is not None and ref_c >= 0.78:
                 return ref_d, max(det.conf if ref_d == 200 else 0.0, ref_c), "ONNX_YOLO+SIFT"
-            if det.conf >= 0.52 and det.box_ed >= 0.020:
+            if det.conf >= 0.52 and det.box_ed >= 0.042:
                 return det.denom, det.conf, "NEEDS_NUM_OCR"
             return None, 0.0, None
         elif det.conf >= 0.56 and det.box_ed >= 0.020:
@@ -981,7 +1027,7 @@ class IndianCurrencyDetector:
                 raw_dets = self._run_yolo_onnx(frame_bgr, resized, edges, conf_thresh=0.38, roi_rect=roi_rect)
             valid_dets: list[_YoloDet] = []
             for det in raw_dets:
-                if state["belt_baseline"] is not None and fg_pct < 65.0:
+                if state["belt_baseline"] is not None and fg_pct < 85.0:
                     if self._box_fg_ratio(fg_mask, det.bbox, roi_rect) < 0.32:
                         continue
                 d_val, d_conf, d_src = self._confirm_or_sift_yolo_det(frame_bgr, det)
@@ -1018,6 +1064,17 @@ class IndianCurrencyDetector:
                 else:
                     state["empty_streak"] = 0
                     state["prev_empty_roi"] = None
+            elif not valid_dets and not state["tracks"] and state["belt_baseline"].shape == roi.shape:
+                prev_g = state["prev_empty_roi"]
+                steady = False
+                if prev_g is not None and prev_g.shape == roi_gray.shape:
+                    steady = float(np.mean(cv2.absdiff(roi_gray, prev_g))) < 4.0
+                state["prev_empty_roi"] = roi_gray.copy()
+                state["empty_streak"] = (state["empty_streak"] + 1) if steady else 0
+                if state["empty_streak"] >= 10:
+                    cur_blur = cv2.GaussianBlur(roi, (7, 7), 0)
+                    state["belt_baseline"] = cv2.addWeighted(state["belt_baseline"], 0.85, cur_blur, 0.15, 0)
+                    state["empty_streak"] = 0
 
             # 3. Persistent Multi-Object Track Matching (IoU + Centroid Distance)
             tracks: list[_Track] = state["tracks"]
